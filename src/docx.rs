@@ -1,0 +1,747 @@
+use crate::Result;
+use crate::config::{Align, Style, pt};
+use crate::markup::Inline;
+use crate::math::Math;
+use crate::model::{BlockKind, Document, Heading, Target, TargetKind};
+use image::ImageFormat;
+use std::fmt::Write as _;
+use std::io::{Cursor, Write as _};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+
+pub fn render(document: &Document) -> Result<Vec<u8>> {
+    let mut writer = Word {
+        document,
+        notes: Vec::new(),
+        images: Vec::new(),
+        page_width: text_width(document),
+    };
+    let body = writer.body()?;
+    writer.package(body)
+}
+
+struct Word<'a> {
+    document: &'a Document,
+    notes: Vec<(usize, String)>,
+    images: Vec<Vec<u8>>,
+    page_width: f64,
+}
+
+impl Word<'_> {
+    fn body(&mut self) -> Result<String> {
+        let doc = self.document;
+        let mut out = String::new();
+        let mut new_page = false;
+        if doc.project.title_page {
+            paragraph(
+                &mut out,
+                "StructuralHeading",
+                false,
+                None,
+                &run(&doc.project.title, ""),
+            );
+            new_page = true;
+        }
+        let headings: Vec<_> = doc
+            .headings()
+            .filter(|h| h.level <= doc.project.contents.depth)
+            .collect();
+        if doc.project.contents.enabled && !headings.is_empty() {
+            self.contents(&mut out, new_page, &headings);
+            new_page = true;
+        }
+        for block in &doc.blocks {
+            match &block.kind {
+                BlockKind::PageBreak => new_page = true,
+                BlockKind::Heading(heading) => {
+                    let chapter = heading.structural
+                        || (heading.level == 1 && doc.project.page.chapters_on_new_page);
+                    let level = heading.level;
+                    let numbered = heading.target.kind == TargetKind::NumberedHeading;
+                    let style = if heading.structural {
+                        "StructuralOutline".to_owned()
+                    } else if numbered {
+                        format!("Heading{level}")
+                    } else {
+                        format!("UnnumberedHeading{level}")
+                    };
+                    let title = anchor(&heading.target, &run(&heading.title, ""));
+                    paragraph(
+                        &mut out,
+                        &style,
+                        chapter || new_page,
+                        numbered.then_some(level),
+                        &title,
+                    );
+                    new_page = false;
+                }
+                BlockKind::Paragraph { text, style } => {
+                    let style = style.as_ref().map_or_else(
+                        || "Normal".to_owned(),
+                        |name| {
+                            format!(
+                                "Named{}",
+                                doc.styles
+                                    .named
+                                    .keys()
+                                    .position(|key| key == name)
+                                    .expect("стиль проверен")
+                            )
+                        },
+                    );
+                    let text = self.inlines(text, false, false);
+                    paragraph(&mut out, &style, new_page, None, &text);
+                    new_page = false;
+                }
+                BlockKind::Equation { math, target } => {
+                    let breaks = if new_page { "<w:pageBreakBefore/>" } else { "" };
+                    let center = twips(self.page_width / 2.0);
+                    let right = twips(self.page_width);
+                    let number = anchor(target, &sequence(target, "Уравнение"));
+                    let formula = equation(math);
+                    write!(out, r#"<w:p><w:pPr><w:pStyle w:val="Equation"/>{breaks}<w:tabs><w:tab w:val="center" w:pos="{center}"/><w:tab w:val="right" w:pos="{right}"/></w:tabs></w:pPr><w:r><w:tab/></w:r>{formula}<w:r><w:tab/></w:r>{}{number}{}</w:p>"#, run("(", ""), run(")", "")).unwrap();
+                    new_page = false;
+                }
+                BlockKind::Figure {
+                    image,
+                    caption,
+                    target,
+                } => {
+                    let mut png = Cursor::new(Vec::new());
+                    image.write_to(&mut png, ImageFormat::Png)?;
+                    self.images.push(png.into_inner());
+                    let id = self.images.len();
+                    let natural_width = f64::from(image.width()) * 0.75;
+                    let natural_height = f64::from(image.height()) * 0.75;
+                    let max_height = text_height(doc) * 0.7;
+                    let scale = (self.page_width / natural_width)
+                        .min(max_height / natural_height)
+                        .min(1.0);
+                    let cx = emu(natural_width * scale);
+                    let cy = emu(natural_height * scale);
+                    let drawing = format!(
+                        r#"<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Рисунок {id}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="Рисунок {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="Image{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+                    );
+                    paragraph(&mut out, "Figure", new_page, None, &drawing);
+                    let caption = self.caption("Рисунок", caption, target);
+                    paragraph(&mut out, "Caption", false, None, &caption);
+                    new_page = false;
+                }
+                BlockKind::Table {
+                    rows,
+                    caption,
+                    target,
+                } => {
+                    let caption = self.caption("Таблица", caption, target);
+                    paragraph(&mut out, "TableCaption", new_page, None, &caption);
+                    self.table(&mut out, rows);
+                    new_page = false;
+                }
+            }
+        }
+        if !doc.bibliography.is_empty() {
+            paragraph(
+                &mut out,
+                "StructuralOutline",
+                true,
+                None,
+                &run("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ", ""),
+            );
+            for entry in &doc.bibliography {
+                let text = anchor_named(
+                    doc.blocks.len() + self.images.len() + 1_000_000 + entry.number,
+                    &format!("Source{}", entry.number),
+                    &run(&format!("{} {}", entry.number, entry.description), ""),
+                );
+                paragraph(&mut out, "Bibliography", false, None, &text);
+            }
+        }
+        let page = &doc.project.page;
+        let (width, height) = page.format.dimensions_mm();
+        let m = &page.margins_mm;
+        let header = if page.header.is_empty() {
+            ""
+        } else {
+            r#"<w:headerReference w:type="default" r:id="Header"/>"#
+        };
+        let footer = if page.footer.is_empty() && !page.number_pages {
+            ""
+        } else {
+            r#"<w:footerReference w:type="default" r:id="Footer"/>"#
+        };
+        let title = if doc.project.title_page {
+            "<w:titlePg/>"
+        } else {
+            ""
+        };
+        write!(
+            out,
+            r#"<w:sectPr>{header}{footer}<w:pgSz w:w="{}" w:h="{}"/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="0"/>{title}</w:sectPr>"#,
+            twips(pt(width)), twips(pt(height)), twips(pt(m.top)), twips(pt(m.right)),
+            twips(pt(m.bottom)), twips(pt(m.left)), twips(pt(m.top * 0.45)), twips(pt(m.bottom * 0.45))
+        ).unwrap();
+        Ok(out)
+    }
+
+    fn contents(&self, out: &mut String, new_page: bool, headings: &[&Heading]) {
+        let depth = self.document.project.contents.depth;
+        paragraph(
+            out,
+            "StructuralHeading",
+            new_page,
+            None,
+            &run(&self.document.project.contents.title, ""),
+        );
+        let instruction = format!(r#"TOC \o "1-{depth}" \h \z \u"#);
+        let mut start = field_start(&instruction);
+        for heading in headings {
+            let prefix = if heading.target.kind == TargetKind::NumberedHeading {
+                format!("{} ", heading.target.value)
+            } else {
+                String::new()
+            };
+            let text = run(&format!("{prefix}{}", heading.title), "");
+            let text = hyperlink(&heading.target.bookmark(), &text);
+            paragraph(
+                out,
+                &format!("TOC{}", heading.level),
+                false,
+                None,
+                &format!("{start}{text}"),
+            );
+            start.clear();
+        }
+        if !self.document.bibliography.is_empty() {
+            paragraph(
+                out,
+                "TOC1",
+                false,
+                None,
+                &run("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ", ""),
+            );
+        }
+        paragraph(out, "TocEnd", false, None, FIELD_END);
+    }
+
+    fn table(&mut self, out: &mut String, rows: &[Vec<Vec<Inline>>]) {
+        let columns = rows[0].len();
+        let width = twips(self.page_width);
+        let cell_width = width / columns as i64;
+        write!(
+            out,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="{width}" w:type="dxa"/><w:tblBorders>"#
+        )
+        .unwrap();
+        for edge in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+            write!(
+                out,
+                r#"<w:{edge} w:val="single" w:sz="4" w:color="333333"/>"#
+            )
+            .unwrap();
+        }
+        out.push_str(r#"</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>"#);
+        for _ in 0..columns {
+            write!(out, r#"<w:gridCol w:w="{cell_width}"/>"#).unwrap();
+        }
+        out.push_str("</w:tblGrid>");
+        for (index, row) in rows.iter().enumerate() {
+            out.push_str("<w:tr><w:trPr><w:cantSplit/>");
+            if index == 0 {
+                out.push_str("<w:tblHeader/>");
+            }
+            out.push_str("</w:trPr>");
+            for cell in row {
+                write!(
+                    out,
+                    r#"<w:tc><w:tcPr><w:tcW w:w="{cell_width}" w:type="dxa"/></w:tcPr>"#
+                )
+                .unwrap();
+                let content = self.inlines(cell, false, false);
+                paragraph(out, "TableText", false, None, &content);
+                out.push_str("</w:tc>");
+            }
+            out.push_str("</w:tr>");
+        }
+        out.push_str("</w:tbl>");
+    }
+
+    fn caption(&mut self, label: &str, caption: &[Inline], target: &Target) -> String {
+        let number = anchor(target, &sequence(target, label));
+        format!(
+            "{}{number}{}{}",
+            run(&format!("{label} "), ""),
+            run(" — ", ""),
+            self.inlines(caption, false, false)
+        )
+    }
+
+    fn inlines(&mut self, nodes: &[Inline], bold: bool, italic: bool) -> String {
+        let mut out = String::new();
+        let formatting = match (bold, italic) {
+            (true, true) => "<w:b/><w:i/>",
+            (true, false) => "<w:b/>",
+            (false, true) => "<w:i/>",
+            _ => "",
+        };
+        for node in nodes {
+            match node {
+                Inline::Text(text) => out.push_str(&run(text, formatting)),
+                Inline::Bold(children) => out.push_str(&self.inlines(children, true, italic)),
+                Inline::Italic(children) => out.push_str(&self.inlines(children, bold, true)),
+                Inline::Math(math) => out.push_str(&equation(math)),
+                Inline::Reference(key) => {
+                    let target = &self.document.references[key];
+                    let numbering = if target.kind == TargetKind::NumberedHeading {
+                        r" \w"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&field(
+                        &format!(r"REF {}{numbering} \h", target.bookmark()),
+                        &target.value,
+                        formatting,
+                    ));
+                }
+                Inline::Cite(keys) => {
+                    out.push_str(&run("[", formatting));
+                    for (index, key) in keys.iter().enumerate() {
+                        if index != 0 {
+                            out.push_str(&run(", ", formatting));
+                        }
+                        let number = self.document.citations[key];
+                        out.push_str(&hyperlink(
+                            &format!("Source{number}"),
+                            &run(&number.to_string(), formatting),
+                        ));
+                    }
+                    out.push_str(&run("]", formatting));
+                }
+                Inline::Footnote(content, number) => {
+                    write!(out, r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="{number}"/></w:r>"#).unwrap();
+                    let content = self.inlines(content, false, false);
+                    self.notes.push((*number, content));
+                }
+            }
+        }
+        out
+    }
+
+    fn package(self, body: String) -> Result<Vec<u8>> {
+        let zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut package = Package(zip);
+        let doc = self.document;
+        let mut relationships = String::new();
+        let mut types = String::new();
+        package.word_part(
+            "Styles",
+            "styles",
+            "styles",
+            &styles(doc),
+            &mut relationships,
+            &mut types,
+        )?;
+        package.word_part(
+            "Numbering",
+            "numbering",
+            "numbering",
+            &numbering(),
+            &mut relationships,
+            &mut types,
+        )?;
+        package.word_part(
+            "Settings",
+            "settings",
+            "settings",
+            &format!(r#"<w:settings xmlns:w="{W}"><w:updateFields w:val="true"/></w:settings>"#),
+            &mut relationships,
+            &mut types,
+        )?;
+        if !self.notes.is_empty() {
+            package.word_part(
+                "Footnotes",
+                "footnotes",
+                "footnotes",
+                &self.footnotes(),
+                &mut relationships,
+                &mut types,
+            )?;
+        }
+        if !doc.project.page.header.is_empty() {
+            let mut xml = format!(r#"<w:hdr xmlns:w="{W}">"#);
+            paragraph(
+                &mut xml,
+                "HeaderFooter",
+                false,
+                None,
+                &run(&doc.project.page.header, ""),
+            );
+            xml.push_str("</w:hdr>");
+            package.word_part(
+                "Header",
+                "header",
+                "header",
+                &xml,
+                &mut relationships,
+                &mut types,
+            )?;
+        }
+        if doc.project.page.number_pages || !doc.project.page.footer.is_empty() {
+            let mut xml = format!(r#"<w:ftr xmlns:w="{W}">"#);
+            let mut footer = run(&doc.project.page.footer, "");
+            if doc.project.page.number_pages {
+                if !doc.project.page.footer.is_empty() {
+                    paragraph(&mut xml, "HeaderFooter", false, None, &footer);
+                }
+                footer = field("PAGE", if doc.project.title_page { "2" } else { "1" }, "");
+            }
+            paragraph(&mut xml, "HeaderFooter", false, None, &footer);
+            xml.push_str("</w:ftr>");
+            package.word_part(
+                "Footer",
+                "footer",
+                "footer",
+                &xml,
+                &mut relationships,
+                &mut types,
+            )?;
+        }
+        for (index, data) in self.images.iter().enumerate() {
+            let id = index + 1;
+            write!(
+                relationships,
+                r#"<Relationship Id="Image{id}" Type="{R}/image" Target="media/image{id}.png"/>"#
+            )
+            .unwrap();
+            package.bytes(&format!("word/media/image{id}.png"), data)?;
+        }
+        package.xml("word/document.xml", &format!(r#"<w:document xmlns:w="{W}" xmlns:r="{R}" xmlns:m="{M}"><w:body>{body}</w:body></w:document>"#))?;
+        let ns = "http://schemas.openxmlformats.org/package/2006/relationships";
+        package.xml("_rels/.rels", &format!(r#"<Relationships xmlns="{ns}"><Relationship Id="Office" Type="{R}/officeDocument" Target="word/document.xml"/></Relationships>"#))?;
+        package.xml(
+            "word/_rels/document.xml.rels",
+            &format!(r#"<Relationships xmlns="{ns}">{relationships}</Relationships>"#),
+        )?;
+        package.xml("[Content_Types].xml", &format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>{types}</Types>"#))?;
+        Ok(package.0.finish()?.into_inner())
+    }
+
+    fn footnotes(&self) -> String {
+        let mut out = format!(
+            r#"<w:footnotes xmlns:w="{W}" xmlns:m="{M}"><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#
+        );
+        for (number, text) in &self.notes {
+            write!(out, r#"<w:footnote w:id="{number}">"#).unwrap();
+            let content = format!(
+                r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteRef/></w:r>{}{text}"#,
+                run(" ", "")
+            );
+            paragraph(&mut out, "FootnoteText", false, None, &content);
+            out.push_str("</w:footnote>");
+        }
+        out.push_str("</w:footnotes>");
+        out
+    }
+}
+
+struct Package(ZipWriter<Cursor<Vec<u8>>>);
+
+impl Package {
+    fn bytes(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        self.0.start_file(
+            name,
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        )?;
+        self.0.write_all(data)?;
+        Ok(())
+    }
+
+    fn xml(&mut self, name: &str, body: &str) -> Result<()> {
+        self.bytes(
+            name,
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>{body}")
+                .as_bytes(),
+        )
+    }
+
+    fn word_part(
+        &mut self,
+        id: &str,
+        file: &str,
+        kind: &str,
+        body: &str,
+        rels: &mut String,
+        types: &mut String,
+    ) -> Result<()> {
+        write!(
+            rels,
+            r#"<Relationship Id="{id}" Type="{R}/{kind}" Target="{file}.xml"/>"#
+        )
+        .unwrap();
+        write!(types, r#"<Override PartName="/word/{file}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml"/>"#).unwrap();
+        self.xml(&format!("word/{file}.xml"), body)
+    }
+}
+
+fn styles(doc: &Document) -> String {
+    let s = &doc.styles;
+    let mut out = format!(r#"<w:styles xmlns:w="{W}">"#);
+    style(&mut out, "Normal", &s.body, "", true);
+    for level in 1..=9 {
+        let outline = format!(r#"<w:keepNext/><w:outlineLvl w:val="{}"/>"#, level - 1);
+        style(
+            &mut out,
+            &format!("Heading{level}"),
+            s.heading(level),
+            &outline,
+            false,
+        );
+        style(
+            &mut out,
+            &format!("UnnumberedHeading{level}"),
+            s.heading(level),
+            &outline,
+            false,
+        );
+        let mut toc = s.body.clone();
+        toc.align = Align::Left;
+        toc.first_line_mm = f64::from(level - 1) * 5.0;
+        style(&mut out, &format!("TOC{level}"), &toc, "", false);
+    }
+    style(
+        &mut out,
+        "StructuralHeading",
+        &s.structural_heading,
+        "<w:keepNext/>",
+        false,
+    );
+    style(
+        &mut out,
+        "StructuralOutline",
+        &s.structural_heading,
+        r#"<w:keepNext/><w:outlineLvl w:val="0"/>"#,
+        false,
+    );
+    style(&mut out, "TableText", &s.table, "", false);
+    style(&mut out, "Caption", &s.caption, "", false);
+    let mut table_caption = s.caption.clone();
+    table_caption.align = Align::Left;
+    style(
+        &mut out,
+        "TableCaption",
+        &table_caption,
+        "<w:keepNext/>",
+        false,
+    );
+    style(&mut out, "FootnoteText", &s.footnote, "", false);
+    style(&mut out, "Bibliography", &s.bibliography, "", false);
+    let mut figure = s.caption.clone();
+    figure.align = Align::Center;
+    figure.first_line_mm = 0.0;
+    style(&mut out, "Figure", &figure, "<w:keepNext/>", false);
+    figure.align = Align::Left;
+    style(&mut out, "Equation", &figure, "", false);
+    figure.align = Align::Center;
+    figure.size_pt = 10.0;
+    style(&mut out, "HeaderFooter", &figure, "", false);
+    figure.size_pt = 1.0;
+    style(&mut out, "TocEnd", &figure, "", false);
+    for (index, settings) in s.named.values().enumerate() {
+        style(&mut out, &format!("Named{index}"), settings, "", false);
+    }
+    out.push_str("</w:styles>");
+    out
+}
+
+fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) {
+    let default = if default { r#" w:default="1""# } else { "" };
+    let name = id
+        .strip_prefix("Heading")
+        .map_or_else(|| id.to_owned(), |level| format!("heading {level}"));
+    let name = xml(&name);
+    let font = xml(&style.font);
+    let align = match style.align {
+        Align::Left => "left",
+        Align::Center => "center",
+        Align::Right => "right",
+        Align::Justify => "both",
+    };
+    let bold = if style.bold { "<w:b/>" } else { "" };
+    let italic = if style.italic { "<w:i/>" } else { "" };
+    let keep = if extra.contains("<w:keepNext/>") {
+        "<w:keepNext/>"
+    } else {
+        ""
+    };
+    let outline = extra.strip_prefix("<w:keepNext/>").unwrap_or(extra);
+    let size = (style.size_pt * 2.0).round() as i64;
+    write!(
+        out,
+        r#"<w:style w:type="paragraph" w:styleId="{id}"{default}><w:name w:val="{name}"/><w:pPr>{keep}<w:spacing w:before="{}" w:after="{}" w:line="{}" w:lineRule="auto"/><w:ind w:firstLine="{}"/><w:jc w:val="{align}"/>{outline}</w:pPr><w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}" w:cs="{font}"/>{bold}{italic}<w:color w:val="000000"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="ru-RU"/></w:rPr></w:style>"#,
+        twips(style.before_pt), twips(style.after_pt), (style.line_spacing * 240.0).round() as i64, twips(pt(style.first_line_mm)),
+    ).unwrap();
+}
+
+fn numbering() -> String {
+    let mut out = format!(
+        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="multilevel"/>"#
+    );
+    for index in 0..9 {
+        let number = (1..=index + 1)
+            .map(|level| format!("%{level}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        write!(out, r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="space"/><w:lvlText w:val="{number}"/><w:lvlJc w:val="left"/></w:lvl>"#).unwrap();
+    }
+    out.push_str(
+        r#"</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+    );
+    out
+}
+
+fn paragraph(out: &mut String, style: &str, page_break: bool, numbering: Option<u8>, text: &str) {
+    write!(out, r#"<w:p><w:pPr><w:pStyle w:val="{style}"/>"#).unwrap();
+    if page_break {
+        out.push_str("<w:pageBreakBefore/>");
+    }
+    if let Some(level) = numbering {
+        write!(
+            out,
+            r#"<w:numPr><w:ilvl w:val="{}"/><w:numId w:val="1"/></w:numPr>"#,
+            level - 1
+        )
+        .unwrap();
+    }
+    write!(out, "</w:pPr>{text}</w:p>").unwrap();
+}
+
+fn equation(math: &Math) -> String {
+    let mut out = "<m:oMath>".to_owned();
+    math_xml(&mut out, math);
+    out.push_str("</m:oMath>");
+    out
+}
+
+fn math_xml(out: &mut String, math: &Math) {
+    match math {
+        Math::Text(text) => write!(
+            out,
+            r#"<m:r><m:t xml:space="preserve">{}</m:t></m:r>"#,
+            xml(text)
+        )
+        .unwrap(),
+        Math::Row(items) => {
+            for item in items {
+                math_xml(out, item);
+            }
+        }
+        Math::Fraction(top, bottom) => {
+            out.push_str("<m:f><m:num>");
+            math_xml(out, top);
+            out.push_str("</m:num><m:den>");
+            math_xml(out, bottom);
+            out.push_str("</m:den></m:f>");
+        }
+        Math::Radical(body) => {
+            out.push_str(r#"<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e>"#);
+            math_xml(out, body);
+            out.push_str("</m:e></m:rad>");
+        }
+        Math::Script { base, sub, sup } => {
+            let tag = match (sub.is_some(), sup.is_some()) {
+                (true, true) => "sSubSup",
+                (true, false) => "sSub",
+                _ => "sSup",
+            };
+            write!(out, "<m:{tag}><m:e>").unwrap();
+            math_xml(out, base);
+            out.push_str("</m:e>");
+            if let Some(sub) = sub {
+                out.push_str("<m:sub>");
+                math_xml(out, sub);
+                out.push_str("</m:sub>");
+            }
+            if let Some(sup) = sup {
+                out.push_str("<m:sup>");
+                math_xml(out, sup);
+                out.push_str("</m:sup>");
+            }
+            write!(out, "</m:{tag}>").unwrap();
+        }
+    }
+}
+
+fn anchor(target: &Target, inner: &str) -> String {
+    anchor_named(target.id, &target.bookmark(), inner)
+}
+
+fn anchor_named(id: usize, name: &str, inner: &str) -> String {
+    format!(r#"<w:bookmarkStart w:id="{id}" w:name="{name}"/>{inner}<w:bookmarkEnd w:id="{id}"/>"#)
+}
+
+fn hyperlink(anchor: &str, inner: &str) -> String {
+    format!(r#"<w:hyperlink w:anchor="{anchor}">{inner}</w:hyperlink>"#)
+}
+
+const FIELD_END: &str = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+
+// Сохранённый результат виден до того, как редактор обновит поле.
+fn field_start(instruction: &str) -> String {
+    let instruction = xml(instruction);
+    format!(
+        r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> {instruction} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#
+    )
+}
+
+fn field(instruction: &str, value: &str, formatting: &str) -> String {
+    format!(
+        "{}{}{FIELD_END}",
+        field_start(instruction),
+        run(value, formatting)
+    )
+}
+
+fn sequence(target: &Target, label: &str) -> String {
+    field(&format!(r"SEQ {label} \* ARABIC"), &target.value, "")
+}
+
+fn run(text: &str, formatting: &str) -> String {
+    let text = xml(text);
+    if formatting.is_empty() {
+        format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+    } else {
+        format!(r#"<w:r><w:rPr>{formatting}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+    }
+}
+
+fn xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn twips(points: f64) -> i64 {
+    (points * 20.0).round() as i64
+}
+
+fn emu(points: f64) -> i64 {
+    (points * 12700.0).round() as i64
+}
+
+fn text_width(doc: &Document) -> f64 {
+    pt(doc.project.page.format.dimensions_mm().0
+        - doc.project.page.margins_mm.left
+        - doc.project.page.margins_mm.right)
+}
+
+fn text_height(doc: &Document) -> f64 {
+    pt(doc.project.page.format.dimensions_mm().1
+        - doc.project.page.margins_mm.top
+        - doc.project.page.margins_mm.bottom)
+}

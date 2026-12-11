@@ -1,0 +1,449 @@
+use crate::Result;
+use crate::config::{Align, Style, pt};
+use crate::markup::Inline;
+use crate::math::Math;
+use crate::model::Document;
+use cairo::Context;
+use pangocairo::{functions, pango};
+use std::ops::Range;
+
+pub fn units(points: f64) -> i32 {
+    (points * f64::from(pango::SCALE)).round() as i32
+}
+
+fn points(units: i32) -> f64 {
+    f64::from(units) / f64::from(pango::SCALE)
+}
+
+#[derive(Default)]
+pub struct Text<'a> {
+    text: String,
+    attributes: pango::AttrList,
+    math: Vec<(i32, Formula)>,
+    links: Vec<(Range<i32>, String)>,
+    notes: Vec<(i32, usize, &'a [Inline])>,
+}
+
+impl Text<'_> {
+    pub fn plain(text: &str) -> Self {
+        let mut result = Self::default();
+        result.push(text);
+        result
+    }
+
+    pub fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    pub fn link(&mut self, text: &str, destination: String) {
+        let start = self.index();
+        self.push(text);
+        self.links.push((start..self.index(), destination));
+    }
+
+    fn index(&self) -> i32 {
+        self.text.len() as i32
+    }
+
+    fn attribute(&self, mut attribute: pango::Attribute, start: i32) {
+        attribute.set_start_index(start as u32);
+        attribute.set_end_index(self.index() as u32);
+        self.attributes.insert(attribute);
+    }
+}
+
+pub struct Typesetter<'a> {
+    pub context: &'a Context,
+    pub document: &'a Document,
+}
+
+impl Typesetter<'_> {
+    pub fn layout(&self, input: Text<'_>, style: &Style, width: f64) -> Result<Paragraph> {
+        let layout = self.basic(&input.text, style, style.size_pt);
+        layout.set_attributes(Some(&input.attributes));
+        layout.set_width(units(width));
+        layout.set_indent(units(pt(style.first_line_mm)));
+        layout.set_wrap(pango::WrapMode::WordChar);
+        layout.set_alignment(match style.align {
+            Align::Left | Align::Justify => pango::Alignment::Left,
+            Align::Center => pango::Alignment::Center,
+            Align::Right => pango::Alignment::Right,
+        });
+        layout.set_justify(style.align == Align::Justify);
+
+        let mut lines = Vec::new();
+        let mut iter = layout.iter();
+        loop {
+            let item = iter
+                .line_readonly()
+                .expect("Pango возвращает строку для любого текста");
+            let (_, logical) = iter.line_extents();
+            let start = item.start_index();
+            let end = start + item.length();
+            let range = start..end;
+            let height = points(logical.height());
+            let line_height = height * style.line_spacing.max(1.0);
+            let line = Line {
+                height: line_height,
+                baseline: points(iter.baseline() - logical.y()) + (line_height - height) / 2.0,
+                offset: points(logical.x()),
+                formulas: input
+                    .math
+                    .iter()
+                    .filter(|(index, _)| range.contains(index))
+                    .map(|(index, math)| (points(item.index_to_x(*index, false)), math.clone()))
+                    .collect(),
+                links: input
+                    .links
+                    .iter()
+                    .filter_map(|(link, name)| {
+                        let start = link.start.max(start);
+                        let end = link.end.min(end);
+                        (start < end).then(|| (item.x_ranges(start, end), name.clone()))
+                    })
+                    .collect(),
+                notes: input
+                    .notes
+                    .iter()
+                    .filter(|(index, _, _)| range.contains(index))
+                    .map(|(_, number, note)| self.note(*number, note, width))
+                    .collect::<Result<_>>()?,
+                item,
+                _layout: layout.clone(),
+            };
+            lines.push(line);
+            if !iter.next_line() {
+                break;
+            }
+        }
+        Ok(Paragraph {
+            lines,
+            before: style.before_pt,
+            after: style.after_pt,
+        })
+    }
+
+    pub fn inline<'a>(&self, text: &mut Text<'a>, nodes: &'a [Inline], style: &Style, width: f64) {
+        for node in nodes {
+            let start = text.index();
+            match node {
+                Inline::Text(value) => text.push(value),
+                Inline::Bold(children) => {
+                    self.inline(
+                        text,
+                        children,
+                        &Style {
+                            bold: true,
+                            ..style.clone()
+                        },
+                        width,
+                    );
+                    text.attribute(
+                        pango::AttrInt::new_weight(pango::Weight::Bold).into(),
+                        start,
+                    );
+                }
+                Inline::Italic(children) => {
+                    self.inline(
+                        text,
+                        children,
+                        &Style {
+                            italic: true,
+                            ..style.clone()
+                        },
+                        width,
+                    );
+                    text.attribute(
+                        pango::AttrInt::new_style(pango::Style::Italic).into(),
+                        start,
+                    );
+                }
+                Inline::Reference(key) => {
+                    let target = &self.document.references[key];
+                    text.link(&target.value, target.bookmark());
+                }
+                Inline::Cite(keys) => {
+                    text.push("[");
+                    for (index, key) in keys.iter().enumerate() {
+                        if index > 0 {
+                            text.push(", ");
+                        }
+                        let number = self.document.citations[key];
+                        text.link(&number.to_string(), format!("Source{number}"));
+                    }
+                    text.push("]");
+                }
+                Inline::Footnote(content, number) => {
+                    text.push(&number.to_string());
+                    text.attribute(
+                        pango::AttrInt::new_rise(units(style.size_pt * 0.32)).into(),
+                        start,
+                    );
+                    text.attribute(
+                        pango::AttrSize::new_size_absolute(units(style.size_pt * 0.68)).into(),
+                        start,
+                    );
+                    text.notes.push((start, *number, content));
+                }
+                Inline::Math(math) => {
+                    let mut formula = self.formula(math, style);
+                    formula.fit(width);
+                    // Прямоугольник резервирует место для формулы при переносе и выравнивании строки.
+                    let extent = pango::Rectangle::new(
+                        0,
+                        units(-formula.ascent()),
+                        units(formula.width()),
+                        units(formula.height()),
+                    );
+                    text.push("\u{fffc}");
+                    text.attribute(pango::AttrShape::new(&extent, &extent).into(), start);
+                    text.math.push((start, formula));
+                }
+            }
+        }
+    }
+
+    fn note(&self, number: usize, note: &[Inline], width: f64) -> Result<Paragraph> {
+        let style = &self.document.styles.footnote;
+        let mut text = Text::plain(&format!("{number} "));
+        self.inline(&mut text, note, style, width);
+        self.layout(text, style, width)
+    }
+
+    fn basic(&self, text: &str, style: &Style, size: f64) -> pango::Layout {
+        let layout = functions::create_layout(self.context);
+        let mut font = pango::FontDescription::new();
+        font.set_family(&style.font);
+        font.set_absolute_size(f64::from(units(size)));
+        if style.bold {
+            font.set_weight(pango::Weight::Bold);
+        }
+        if style.italic {
+            font.set_style(pango::Style::Italic);
+        }
+        layout.set_font_description(Some(&font));
+        layout.set_text(text);
+        layout
+    }
+
+    pub fn formula(&self, math: &Math, style: &Style) -> Formula {
+        let root = self.math_box(math, style, style.size_pt);
+        Formula { root, scale: 1.0 }
+    }
+
+    fn glyph(&self, text: &str, style: &Style, size: f64) -> MathBox {
+        let layout = self.basic(text, style, size);
+        let (_, logical) = layout.extents();
+        let baseline = points(layout.baseline());
+        MathBox {
+            width: points(logical.width()),
+            ascent: baseline,
+            descent: points(logical.height()) - baseline,
+            content: vec![MathItem::Glyph(layout, -baseline)],
+        }
+    }
+
+    fn math_box(&self, node: &Math, style: &Style, size: f64) -> MathBox {
+        match node {
+            Math::Text(text) => {
+                let text = if matches!(text.as_str(), "+" | "−" | "=" | "×" | "≤" | "≥" | "≈")
+                {
+                    format!("\u{2009}{text}\u{2009}")
+                } else {
+                    text.to_owned()
+                };
+                self.glyph(&text, style, size)
+            }
+            Math::Row(items) => {
+                let mut row = MathBox::default();
+                for item in items {
+                    let child = self.math_box(item, style, size);
+                    row.add(child, row.width, 0.0);
+                }
+                row
+            }
+            Math::Fraction(top, bottom) => {
+                let top = self.math_box(top, style, size * 0.82);
+                let bottom = self.math_box(bottom, style, size * 0.82);
+                let width = top.width.max(bottom.width) + size * 0.28;
+                let axis = -size * 0.25;
+                let gap = size * 0.13;
+                let mut row = MathBox {
+                    width,
+                    ..MathBox::default()
+                };
+                let (top_x, top_y) = ((width - top.width) / 2.0, axis - gap - top.descent);
+                let (bottom_x, bottom_y) =
+                    ((width - bottom.width) / 2.0, axis + gap + bottom.ascent);
+                row.add(top, top_x, top_y);
+                row.add(bottom, bottom_x, bottom_y);
+                row.content
+                    .push(MathItem::Rule(0.0, axis, width, size * 0.052));
+                row
+            }
+            Math::Radical(body) => {
+                let body = self.math_box(body, style, size);
+                let gap = size * 0.08;
+                let axis = -body.ascent - gap;
+                let mut root =
+                    self.glyph("√", style, size.max((body.ascent + body.descent) * 0.82));
+                let start = root.width;
+                let width = body.width + gap;
+                root.add(body, start + gap, 0.0);
+                root.ascent = root.ascent.max(-axis);
+                root.content
+                    .push(MathItem::Rule(start, axis, width, size * 0.052));
+                root
+            }
+            Math::Script { base, sub, sup } => {
+                let mut base = self.math_box(base, style, size);
+                let x = base.width;
+                let superscript = -base.ascent * 0.58;
+                if let Some(sub) = sub {
+                    let index = self.math_box(sub, style, size * 0.67);
+                    let y = base.descent + index.ascent * 0.30;
+                    base.add(index, x, y);
+                }
+                if let Some(sup) = sup {
+                    let exponent = self.math_box(sup, style, size * 0.67);
+                    base.add(exponent, x, superscript);
+                }
+                base
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Formula {
+    root: MathBox,
+    scale: f64,
+}
+
+impl Formula {
+    pub fn fit(&mut self, width: f64) {
+        self.scale = (width / self.root.width).min(1.0);
+    }
+
+    pub fn width(&self) -> f64 {
+        self.root.width * self.scale
+    }
+
+    pub fn height(&self) -> f64 {
+        (self.root.ascent + self.root.descent) * self.scale
+    }
+
+    pub fn ascent(&self) -> f64 {
+        self.root.ascent * self.scale
+    }
+
+    pub fn draw(&self, context: &Context, x: f64, baseline: f64) -> Result<()> {
+        context.save()?;
+        context.translate(x, baseline);
+        context.scale(self.scale, self.scale);
+        let result = self.root.draw(context, 0.0, 0.0);
+        context.restore()?;
+        result
+    }
+}
+
+#[derive(Clone, Default)]
+struct MathBox {
+    width: f64,
+    ascent: f64,
+    descent: f64,
+    content: Vec<MathItem>,
+}
+
+impl MathBox {
+    fn add(&mut self, child: Self, x: f64, y: f64) {
+        self.width = self.width.max(x + child.width);
+        self.ascent = self.ascent.max(child.ascent - y);
+        self.descent = self.descent.max(child.descent + y);
+        self.content.push(MathItem::Child(child, x, y));
+    }
+
+    fn draw(&self, context: &Context, x: f64, baseline: f64) -> Result<()> {
+        for item in &self.content {
+            match item {
+                MathItem::Glyph(layout, offset) => {
+                    context.move_to(x, baseline + offset);
+                    functions::show_layout(context, layout);
+                }
+                MathItem::Rule(left, offset, width, thickness) => {
+                    context.rectangle(x + left, baseline + offset, *width, *thickness);
+                    context.fill()?;
+                }
+                MathItem::Child(child, dx, dy) => child.draw(context, x + dx, baseline + dy)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum MathItem {
+    Glyph(pango::Layout, f64),
+    Rule(f64, f64, f64, f64),
+    Child(MathBox, f64, f64),
+}
+
+#[derive(Clone)]
+pub struct Paragraph {
+    pub lines: Vec<Line>,
+    pub before: f64,
+    pub after: f64,
+}
+
+impl Paragraph {
+    pub fn height(&self) -> f64 {
+        self.before + self.lines.iter().map(|line| line.height).sum::<f64>() + self.after
+    }
+}
+
+#[derive(Clone)]
+pub struct Line {
+    pub height: f64,
+    pub baseline: f64,
+    offset: f64,
+    formulas: Vec<(f64, Formula)>,
+    links: Vec<(Vec<i32>, String)>,
+    pub notes: Vec<Paragraph>,
+    item: pango::LayoutLine,
+    _layout: pango::Layout,
+}
+
+impl Line {
+    pub fn draw(&self, cr: &Context, left: f64, top: f64) -> Result<()> {
+        let x = left + self.offset;
+        let baseline = top + self.baseline;
+        cr.move_to(x, baseline);
+        functions::show_layout_line(cr, &self.item);
+        for (offset, formula) in &self.formulas {
+            formula.draw(cr, x + offset, baseline)?;
+        }
+        for (ranges, destination) in &self.links {
+            for pair in ranges.chunks_exact(2) {
+                link(
+                    cr,
+                    destination,
+                    left + points(pair[0]),
+                    top,
+                    points(pair[1] - pair[0]),
+                    self.height,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn link(cr: &Context, destination: &str, x: f64, y: f64, width: f64, height: f64) {
+    if width > 0.0 {
+        cr.tag_begin(
+            "Link",
+            &format!("dest='{destination}' rect=[{x} {y} {width} {height}]"),
+        );
+        cr.tag_end("Link");
+    }
+}
