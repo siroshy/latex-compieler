@@ -1,8 +1,10 @@
+//! Упаковка структуры документа в OOXML с редактируемыми полями Word.
+
 use crate::Result;
 use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
 use crate::math::Math;
-use crate::model::{BlockKind, Document, Heading, Target, TargetKind};
+use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use image::ImageFormat;
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
@@ -50,7 +52,7 @@ impl Word<'_> {
             .headings()
             .filter(|h| h.level <= doc.project.contents.depth)
             .collect();
-        if doc.project.contents.enabled && !headings.is_empty() {
+        if doc.project.contents.enabled && (!headings.is_empty() || !doc.bibliography.is_empty()) {
             self.contents(&mut out, new_page, &headings);
             new_page = true;
         }
@@ -80,19 +82,9 @@ impl Word<'_> {
                     new_page = false;
                 }
                 BlockKind::Paragraph { text, style } => {
-                    let style = style.as_ref().map_or_else(
-                        || "Normal".to_owned(),
-                        |name| {
-                            format!(
-                                "Named{}",
-                                doc.styles
-                                    .named
-                                    .keys()
-                                    .position(|key| key == name)
-                                    .expect("стиль проверен")
-                            )
-                        },
-                    );
+                    let style = style
+                        .as_ref()
+                        .map_or_else(|| "Normal".to_owned(), |name| format!("Named_{name}"));
                     let text = self.inlines(text, false, false);
                     paragraph(&mut out, &style, new_page, None, &text);
                     new_page = false;
@@ -144,16 +136,15 @@ impl Word<'_> {
             }
         }
         if !doc.bibliography.is_empty() {
-            paragraph(
-                &mut out,
-                "StructuralOutline",
-                true,
-                None,
-                &run("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ", ""),
+            let title = anchor_named(
+                doc.blocks.len() + 1,
+                "Bibliography",
+                &run(BIBLIOGRAPHY_TITLE, ""),
             );
+            paragraph(&mut out, "StructuralOutline", true, None, &title);
             for entry in &doc.bibliography {
                 let text = anchor_named(
-                    doc.blocks.len() + self.images.len() + 1_000_000 + entry.number,
+                    doc.blocks.len() + 1 + entry.number,
                     &format!("Source{}", entry.number),
                     &run(&format!("{} {}", entry.number, entry.description), ""),
                 );
@@ -216,13 +207,9 @@ impl Word<'_> {
             start.clear();
         }
         if !self.document.bibliography.is_empty() {
-            paragraph(
-                out,
-                "TOC1",
-                false,
-                None,
-                &run("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ", ""),
-            );
+            let title = run(BIBLIOGRAPHY_TITLE, "");
+            let title = hyperlink("Bibliography", &title);
+            paragraph(out, "TOC1", false, None, &format!("{start}{title}"));
         }
         paragraph(out, "TocEnd", false, None, FIELD_END);
     }
@@ -243,7 +230,11 @@ impl Word<'_> {
             )
             .unwrap();
         }
-        out.push_str(r#"</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>"#);
+        out.push_str(r#"</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar>"#);
+        for edge in ["top", "left", "bottom", "right"] {
+            write!(out, r#"<w:{edge} w:w="80" w:type="dxa"/>"#).unwrap();
+        }
+        out.push_str("</w:tblCellMar></w:tblPr><w:tblGrid>");
         for _ in 0..columns {
             write!(out, r#"<w:gridCol w:w="{cell_width}"/>"#).unwrap();
         }
@@ -348,7 +339,7 @@ impl Word<'_> {
             "Numbering",
             "numbering",
             "numbering",
-            &numbering(),
+            &numbering(doc),
             &mut relationships,
             &mut types,
         )?;
@@ -356,7 +347,7 @@ impl Word<'_> {
             "Settings",
             "settings",
             "settings",
-            &format!(r#"<w:settings xmlns:w="{W}"><w:updateFields w:val="true"/></w:settings>"#),
+            &format!(r#"<w:settings xmlns:w="{W}" xmlns:m="{M}"><w:updateFields w:val="true"/><m:mathPr><m:mathFont m:val="{}"/></m:mathPr></w:settings>"#, xml(&doc.styles.math_font)),
             &mut relationships,
             &mut types,
         )?;
@@ -529,6 +520,7 @@ fn styles(doc: &Document) -> String {
     style(&mut out, "Caption", &s.caption, "", false);
     let mut table_caption = s.caption.clone();
     table_caption.align = Align::Left;
+    table_caption.after_pt += 4.0;
     style(
         &mut out,
         "TableCaption",
@@ -538,19 +530,39 @@ fn styles(doc: &Document) -> String {
     );
     style(&mut out, "FootnoteText", &s.footnote, "", false);
     style(&mut out, "Bibliography", &s.bibliography, "", false);
-    let mut figure = s.caption.clone();
-    figure.align = Align::Center;
-    figure.first_line_mm = 0.0;
+    let figure = Style {
+        align: Align::Center,
+        first_line_mm: 0.0,
+        before_pt: 5.0,
+        after_pt: 5.0,
+        ..s.caption.clone()
+    };
     style(&mut out, "Figure", &figure, "<w:keepNext/>", false);
-    figure.align = Align::Left;
-    style(&mut out, "Equation", &figure, "", false);
-    figure.align = Align::Center;
-    figure.size_pt = 10.0;
-    style(&mut out, "HeaderFooter", &figure, "", false);
-    figure.size_pt = 1.0;
-    style(&mut out, "TocEnd", &figure, "", false);
-    for (index, settings) in s.named.values().enumerate() {
-        style(&mut out, &format!("Named{index}"), settings, "", false);
+    let equation = Style {
+        align: Align::Left,
+        first_line_mm: 0.0,
+        line_spacing: 1.0,
+        before_pt: 6.0,
+        after_pt: 6.0,
+        ..s.body.clone()
+    };
+    style(&mut out, "Equation", &equation, "", false);
+    let mut furniture = Style {
+        align: Align::Center,
+        first_line_mm: 0.0,
+        size_pt: 10.0,
+        line_spacing: 1.0,
+        before_pt: 0.0,
+        after_pt: 0.0,
+        bold: false,
+        italic: false,
+        ..s.body.clone()
+    };
+    style(&mut out, "HeaderFooter", &furniture, "", false);
+    furniture.size_pt = 1.0;
+    style(&mut out, "TocEnd", &furniture, "", false);
+    for (name, settings) in &s.named {
+        style(&mut out, &format!("Named_{name}"), settings, "", false);
     }
     out.push_str("</w:styles>");
     out
@@ -558,9 +570,10 @@ fn styles(doc: &Document) -> String {
 
 fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) {
     let default = if default { r#" w:default="1""# } else { "" };
-    let name = id
-        .strip_prefix("Heading")
-        .map_or_else(|| id.to_owned(), |level| format!("heading {level}"));
+    let name = id.strip_prefix("Heading").map_or_else(
+        || id.strip_prefix("Named_").unwrap_or(id).to_owned(),
+        |level| format!("heading {level}"),
+    );
     let name = xml(&name);
     let font = xml(&style.font);
     let align = match style.align {
@@ -585,7 +598,7 @@ fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) 
     ).unwrap();
 }
 
-fn numbering() -> String {
+fn numbering(doc: &Document) -> String {
     let mut out = format!(
         r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="multilevel"/>"#
     );
@@ -594,7 +607,8 @@ fn numbering() -> String {
             .map(|level| format!("%{level}"))
             .collect::<Vec<_>>()
             .join(".");
-        write!(out, r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="space"/><w:lvlText w:val="{number}"/><w:lvlJc w:val="left"/></w:lvl>"#).unwrap();
+        let indent = twips(pt(doc.styles.heading(index + 1).first_line_mm));
+        write!(out, r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="space"/><w:lvlText w:val="{number}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="0" w:firstLine="{indent}"/></w:pPr></w:lvl>"#).unwrap();
     }
     out.push_str(
         r#"</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,

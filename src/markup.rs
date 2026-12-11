@@ -1,3 +1,5 @@
+//! Разбор текстовых файлов с сохранением строк для сообщений об ошибках.
+
 use crate::config::valid_key;
 use crate::math::{self, Math};
 use crate::{Result, read_text};

@@ -1,14 +1,15 @@
+//! Разбиение документа на страницы и отрисовка рассчитанного PDF.
+
 mod text;
 
 use crate::Result;
 use crate::config::{Align, Style, pt};
-use crate::model::{BlockKind, Document, Heading, Target, TargetKind};
+use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use cairo::{Context, Format, ImageSurface, PdfMetadata, PdfOutline, PdfSurface};
 use image::DynamicImage;
 use std::collections::BTreeMap;
 use text::{Formula, Line, Paragraph, Text, Typesetter, link};
 
-const BIBLIOGRAPHY_TITLE: &str = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ";
 const NOTES_GAP: f64 = 10.0;
 
 pub fn render(document: &Document) -> Result<Vec<u8>> {
@@ -17,6 +18,7 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
     surface.set_metadata(PdfMetadata::Title, &document.project.title)?;
     let context = Context::new(&surface)?;
     let mut layout = Layout::new(document, &context);
+    // Сначала рассчитываем страницы и адреса заголовков, затем рисуем оглавление с готовыми номерами.
     layout.assemble()?;
     layout.draw(&surface)?;
     drop(layout);
@@ -54,7 +56,11 @@ enum Draw {
     Image(ImageSurface, f64, f64, f64, f64),
     Border(f64, f64, f64, f64),
     Destination(String, f64),
-    ContentsPage(String, f64),
+    ContentsPage {
+        destination: String,
+        y: f64,
+        leader_left: f64,
+    },
 }
 
 impl Page {
@@ -164,11 +170,19 @@ impl<'a> Layout<'a> {
             .layout(text, &style, self.width - indent - number_width)?;
         self.ensure(para.lines[0].height + para.before, 0.0)?;
         self.page_mut().y += para.before;
-        let y = self.page().y;
-        self.page_mut().objects.push(Draw::ContentsPage(target, y));
-        for line in para.lines {
+        let last = para.lines.len() - 1;
+        for (index, line) in para.lines.into_iter().enumerate() {
             self.ensure(line.height, 0.0)?;
+            let y = self.page().y;
+            let leader_left = self.left + indent + line.right_edge() + 6.0;
             self.line(line, self.left + indent);
+            if index == last {
+                self.page_mut().objects.push(Draw::ContentsPage {
+                    destination: target.clone(),
+                    y,
+                    leader_left,
+                });
+            }
         }
         self.page_mut().y += para.after;
         Ok(())
@@ -240,7 +254,7 @@ impl<'a> Layout<'a> {
                 caption,
                 target,
             } => {
-                let caption = self.caption("Рисунок", caption, target, Align::Center)?;
+                let caption = self.caption("Рисунок", caption, target, doc.styles.caption.align)?;
                 let natural_width = f64::from(image.width()) * 0.75;
                 let natural_height = f64::from(image.height()) * 0.75;
                 let max_height = ((self.bottom - self.top) * 0.7)
@@ -388,6 +402,7 @@ impl<'a> Layout<'a> {
         page.objects.push(Draw::Line(line, x, y));
     }
 
+    // Место для сносок резервируется вместе со строкой, где стоит их знак.
     fn ensure(&mut self, height: f64, notes: f64) -> Result<()> {
         let extra_notes = if notes > 0.0 && self.page().notes.is_empty() {
             NOTES_GAP
@@ -496,20 +511,37 @@ impl<'a> Layout<'a> {
                         );
                         cr.tag_end("cairo.dest");
                     }
-                    Draw::ContentsPage(name, y) => {
-                        let number = self.destinations[name].to_string();
+                    Draw::ContentsPage {
+                        destination,
+                        y,
+                        leader_left,
+                    } => {
+                        let number = self.destinations[destination].to_string();
                         let mut style = doc.styles.body.clone();
                         style.align = Align::Right;
                         style.first_line_mm = 0.0;
                         let number = self.text.layout(Text::plain(&number), &style, self.width)?;
-                        number.lines[0].draw(cr, self.left, *y)?;
+                        let line = &number.lines[0];
+                        let number_left = self.left + line.left_edge();
+                        let leader_right = number_left - 6.0;
+                        if leader_right > *leader_left {
+                            let baseline = *y + line.baseline;
+                            cr.save()?;
+                            cr.set_line_width(0.7);
+                            cr.set_dash(&[0.7, 2.4], 0.0);
+                            cr.move_to(*leader_left, baseline - 0.4);
+                            cr.line_to(leader_right, baseline - 0.4);
+                            cr.stroke()?;
+                            cr.restore()?;
+                        }
+                        line.draw(cr, self.left, *y)?;
                         link(
                             cr,
-                            name,
-                            self.left + self.width - style.size_pt * 3.0,
+                            destination,
+                            number_left,
                             *y,
-                            style.size_pt * 3.0,
-                            number.lines[0].height,
+                            self.width - line.left_edge(),
+                            line.height,
                         );
                     }
                 }
@@ -601,7 +633,7 @@ fn cairo_image(image: &DynamicImage) -> Result<ImageSurface> {
     let stride = Format::ARgb32.stride_for_width(width)?;
     let mut pixels = vec![0; stride as usize * height as usize];
     for (row, output) in rgba.rows().zip(pixels.chunks_exact_mut(stride as usize)) {
-        for (pixel, dest) in row.zip(output.chunks_exact_mut(4)) {
+        for (pixel, dest) in row.zip(output.as_chunks_mut::<4>().0) {
             let [r, g, b, a] = pixel.0;
             // Cairo принимает предварительно умноженные компоненты в порядке байтов платформы.
             let channel = |value| (u32::from(value) * u32::from(a) + 127) / 255;

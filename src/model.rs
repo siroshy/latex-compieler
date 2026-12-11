@@ -1,3 +1,5 @@
+//! Общая модель документа с разрешёнными стилями, метками и нумерацией.
+
 use crate::Result;
 use crate::config::{Project, ResolvedStyles, read_yaml, valid_key};
 use crate::markup::{self, Cell, Inline, SourceBlock};
@@ -6,6 +8,8 @@ use image::{DynamicImage, ImageFormat, ImageReader};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+pub const BIBLIOGRAPHY_TITLE: &str = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ";
 
 pub struct Document {
     pub project: Project,
@@ -93,7 +97,10 @@ impl Document {
         let sources = if let Some(file) = &project.bibliography {
             let bibliography: BibliographyFile = read_yaml(&root.join(file))?;
             for (key, description) in &bibliography.sources {
-                if !valid_key(key) || description.trim().is_empty() {
+                if !valid_key(key)
+                    || description.trim().is_empty()
+                    || description.chars().any(char::is_control)
+                {
                     return Err(format!("недопустимая запись библиографии {key:?}").into());
                 }
             }
@@ -202,11 +209,14 @@ impl Assembly {
             }
             SourceBlock::Heading {
                 level,
-                title,
+                mut title,
                 numbered,
                 structural,
                 label,
             } => {
+                if structural {
+                    title = title.to_uppercase();
+                }
                 let level = if structural {
                     1
                 } else {

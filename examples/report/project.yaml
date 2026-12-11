@@ -17,6 +17,7 @@ files:
   - path: measurements.tex
     level: 2
 styles:
+  math_font: DejaVu Math TeX Gyre
   body:
     font: Liberation Serif
     size_pt: 14

@@ -1,3 +1,5 @@
+//! Дерево формул, из которого строятся элементы Word и геометрия PDF.
+
 use crate::Result;
 use crate::markup::{control, group};
 

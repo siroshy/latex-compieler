@@ -1,3 +1,5 @@
+//! Формирование строк Pango и размещение формул внутри текста.
+
 use crate::Result;
 use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
@@ -87,6 +89,7 @@ impl Typesetter<'_> {
                 height: line_height,
                 baseline: points(iter.baseline() - logical.y()) + (line_height - height) / 2.0,
                 offset: points(logical.x()),
+                width: points(logical.width()),
                 formulas: input
                     .math
                     .iter()
@@ -227,7 +230,11 @@ impl Typesetter<'_> {
     }
 
     pub fn formula(&self, math: &Math, style: &Style) -> Formula {
-        let root = self.math_box(math, style, style.size_pt);
+        let style = Style {
+            font: self.document.styles.math_font.clone(),
+            ..style.clone()
+        };
+        let root = self.math_box(math, &style, style.size_pt);
         Formula { root, scale: 1.0 }
     }
 
@@ -406,6 +413,7 @@ pub struct Line {
     pub height: f64,
     pub baseline: f64,
     offset: f64,
+    width: f64,
     formulas: Vec<(f64, Formula)>,
     links: Vec<(Vec<i32>, String)>,
     pub notes: Vec<Paragraph>,
@@ -414,6 +422,14 @@ pub struct Line {
 }
 
 impl Line {
+    pub fn left_edge(&self) -> f64 {
+        self.offset
+    }
+
+    pub fn right_edge(&self) -> f64 {
+        self.offset + self.width
+    }
+
     pub fn draw(&self, cr: &Context, left: f64, top: f64) -> Result<()> {
         let x = left + self.offset;
         let baseline = top + self.baseline;
@@ -423,13 +439,13 @@ impl Line {
             formula.draw(cr, x + offset, baseline)?;
         }
         for (ranges, destination) in &self.links {
-            for pair in ranges.chunks_exact(2) {
+            for [from, to] in ranges.as_chunks::<2>().0 {
                 link(
                     cr,
                     destination,
-                    left + points(pair[0]),
+                    left + points(*from),
                     top,
-                    points(pair[1] - pair[0]),
+                    points(to - from),
                     self.height,
                 );
             }
