@@ -1,3 +1,5 @@
+//! Чтение манифеста и наследование стилей перед сборкой документа.
+
 use crate::{Result, read_text};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -151,6 +153,7 @@ impl Default for Style {
 #[serde(default, deny_unknown_fields)]
 pub struct Styles {
     body: StylePatch,
+    math_font: Option<String>,
     headings: BTreeMap<u8, StylePatch>,
     structural_heading: StylePatch,
     table: StylePatch,
@@ -199,6 +202,7 @@ impl StylePatch {
 
 pub struct ResolvedStyles {
     pub body: Style,
+    pub math_font: String,
     pub headings: Vec<Style>,
     pub structural_heading: Style,
     pub table: Style,
@@ -219,6 +223,16 @@ impl Project {
         let project: Self = read_yaml(path)?;
         if project.title.trim().is_empty() || project.files.is_empty() {
             return Err("в project.yaml обязательны непустые title и files".into());
+        }
+        for (name, value) in [
+            ("title", project.title.as_str()),
+            ("contents.title", project.contents.title.as_str()),
+            ("page.header", project.page.header.as_str()),
+            ("page.footer", project.page.footer.as_str()),
+        ] {
+            if value.chars().any(char::is_control) {
+                return Err(format!("в {name} допустим только однострочный текст").into());
+            }
         }
         if !(1..=9).contains(&project.contents.depth) {
             return Err("contents.depth должен быть от 1 до 9".into());
@@ -241,6 +255,10 @@ impl Project {
     pub fn resolve_styles(&self, root: &Path) -> Result<ResolvedStyles> {
         let mut body = Style::default();
         self.styles.body.apply(&mut body);
+        let math_font = self.styles.math_font.as_deref().unwrap_or("Cambria Math");
+        if math_font.trim().is_empty() || math_font.chars().any(char::is_control) {
+            return Err("styles.math_font содержит недопустимое имя гарнитуры".into());
+        }
         let mut heading = Style {
             bold: true,
             align: Align::Left,
@@ -322,11 +340,11 @@ impl Project {
         .chain(named.iter().map(|(name, style)| (name.as_str(), style)))
         {
             if style.font.trim().is_empty()
-                || style.font.contains('\0')
+                || style.font.chars().any(char::is_control)
                 || !style.size_pt.is_finite()
                 || !(1.0..=163.0).contains(&style.size_pt)
                 || !style.line_spacing.is_finite()
-                || !(0.5..=4.0).contains(&style.line_spacing)
+                || !(1.0..=4.0).contains(&style.line_spacing)
                 || !(0.0..text_width).contains(&style.first_line_mm)
                 || !(0.0..text_height_pt).contains(&style.before_pt)
                 || !(0.0..text_height_pt).contains(&style.after_pt)
@@ -336,6 +354,7 @@ impl Project {
         }
         Ok(ResolvedStyles {
             body,
+            math_font: math_font.to_owned(),
             headings,
             structural_heading: heading,
             table,
