@@ -8,7 +8,7 @@ license = "MIT"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
-cairo-rs = { version = "0.21", features = ["pdf"] }
+cairo-rs = { version = "0.21", features = ["pdf", "v1_16"] }
 pangocairo = "0.21"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
