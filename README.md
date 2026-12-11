@@ -11,7 +11,7 @@
 следующая команда устанавливает системные зависимости.
 
 ```bash
-sudo apt install pkg-config libcairo2-dev libpango1.0-dev fonts-liberation fonts-dejavu-extra
+sudo apt install build-essential pkg-config libcairo2-dev libpango1.0-dev fonts-liberation fonts-dejavu-extra
 ```
 
 ```bash
@@ -25,6 +25,53 @@ cargo run -- build examples/report/project.yaml --format docx --out-dir build/wo
 Флаг `--format` принимает `pdf`, `docx` или `both`.
 Если путь к проекту пропущен, команда ищет `project.yaml` в текущей папке.
 Ошибки в исходниках содержат путь к файлу и номер строки начала блока.
+
+## Сборка исполняемого файла
+
+Оба скрипта собирают релиз по `Cargo.lock`, проверяют запуск с `--help` и печатают
+полный путь к исполняемому файлу.
+
+### Linux
+
+После установки зависимостей запустите скрипт из корня репозитория.
+
+```bash
+./scripts/build-linux.sh
+```
+
+Для Linux x86-64 с GNU libc файл будет в `target/x86_64-unknown-linux-gnu/release/latex-compiler`.
+Этот пример использует его для создания PDF и DOCX.
+
+```bash
+./target/x86_64-unknown-linux-gnu/release/latex-compiler build examples/report/project.yaml
+```
+
+### Windows x64
+
+Установите [MSYS2](https://www.msys2.org/), обновите пакеты командой `pacman -Syu`
+и откройте терминал **MSYS2 UCRT64**. Установите Rust, GCC, pkg-config, Cairo и Pango
+из этого окружения. [Документация MSYS2 UCRT64](https://www.msys2.org/docs/environments/)
+
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-cairo mingw-w64-ucrt-x86_64-pango
+```
+
+В PowerShell из корня репозитория выполните скрипт. Если MSYS2 установлен в другой
+каталог, укажите его параметром `-Msys2Root`, например `-Msys2Root 'D:\msys64'`.
+
+```powershell
+.\scripts\build-windows.ps1
+```
+
+Результат находится в `target\x86_64-pc-windows-gnu\release\latex-compiler.exe`.
+Для запуска из PowerShell добавьте каталог DLL MSYS2 в `PATH` текущего сеанса.
+Если MSYS2 установлен в другом месте, используйте его путь.
+
+```powershell
+$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+.\target\x86_64-pc-windows-gnu\release\latex-compiler.exe build examples/report/project.yaml
+```
 
 ## Настройки проекта
 
