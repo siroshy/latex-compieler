@@ -1,0 +1,32 @@
+title: Пример отчёта об измерениях
+title_page: true
+page:
+  format: a4
+  margins_mm:
+    top: 20
+    right: 15
+    bottom: 20
+    left: 30
+  number_pages: true
+  chapters_on_new_page: true
+contents:
+  enabled: true
+  depth: 3
+files:
+  - path: methods.tex
+  - path: measurements.tex
+    level: 2
+styles:
+  body:
+    font: Liberation Serif
+    size_pt: 14
+    line_spacing: 1.5
+  headings:
+    1:
+      size_pt: 14
+  table:
+    font: Liberation Serif
+    size_pt: 12
+style_files:
+  - styles.yaml
+bibliography: references.yaml

@@ -1,0 +1,14 @@
+[package]
+name = "latex-compiler"
+version = "0.1.0"
+edition = "2024"
+description = "Компилятор научных документов в PDF и DOCX"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+cairo-rs = { version = "0.21", features = ["pdf"] }
+pangocairo = "0.21"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }

@@ -1,0 +1,364 @@
+use crate::{Result, read_text};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    pub title: String,
+    #[serde(default)]
+    pub title_page: bool,
+    #[serde(default)]
+    pub page: Page,
+    #[serde(default)]
+    pub contents: Contents,
+    pub files: Vec<Source>,
+    #[serde(default)]
+    pub styles: Styles,
+    #[serde(default)]
+    pub style_files: Vec<PathBuf>,
+    pub bibliography: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub path: PathBuf,
+    pub level: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Page {
+    pub format: Paper,
+    pub margins_mm: Margins,
+    pub header: String,
+    pub footer: String,
+    pub number_pages: bool,
+    pub chapters_on_new_page: bool,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self {
+            format: Paper::A4,
+            margins_mm: Margins::default(),
+            header: String::new(),
+            footer: String::new(),
+            number_pages: true,
+            chapters_on_new_page: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Paper {
+    A3,
+    #[default]
+    A4,
+    Letter,
+}
+
+impl Paper {
+    pub fn dimensions_mm(&self) -> (f64, f64) {
+        match self {
+            Self::A3 => (297.0, 420.0),
+            Self::A4 => (210.0, 297.0),
+            Self::Letter => (215.9, 279.4),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Margins {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+impl Default for Margins {
+    fn default() -> Self {
+        Self {
+            top: 20.0,
+            right: 15.0,
+            bottom: 20.0,
+            left: 30.0,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Contents {
+    pub enabled: bool,
+    pub title: String,
+    pub depth: u8,
+}
+
+impl Default for Contents {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            title: "СОДЕРЖАНИЕ".into(),
+            depth: 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Clone)]
+pub struct Style {
+    pub font: String,
+    pub size_pt: f64,
+    pub line_spacing: f64,
+    pub first_line_mm: f64,
+    pub before_pt: f64,
+    pub after_pt: f64,
+    pub bold: bool,
+    pub italic: bool,
+    pub align: Align,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            font: "Times New Roman".into(),
+            size_pt: 14.0,
+            line_spacing: 1.5,
+            first_line_mm: 12.5,
+            before_pt: 0.0,
+            after_pt: 0.0,
+            bold: false,
+            italic: false,
+            align: Align::Justify,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Styles {
+    body: StylePatch,
+    headings: BTreeMap<u8, StylePatch>,
+    structural_heading: StylePatch,
+    table: StylePatch,
+    caption: StylePatch,
+    footnote: StylePatch,
+    bibliography: StylePatch,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StylePatch {
+    font: Option<String>,
+    size_pt: Option<f64>,
+    line_spacing: Option<f64>,
+    first_line_mm: Option<f64>,
+    before_pt: Option<f64>,
+    after_pt: Option<f64>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    align: Option<Align>,
+}
+
+impl StylePatch {
+    fn apply(&self, style: &mut Style) {
+        if let Some(font) = &self.font {
+            style.font.clone_from(font);
+        }
+        // Явно заданные свойства перекрывают унаследованные значения.
+        macro_rules! overwrite {
+            ($($property:ident),+) => {
+                $(if let Some(value) = self.$property { style.$property = value; })+
+            };
+        }
+        overwrite!(
+            size_pt,
+            line_spacing,
+            first_line_mm,
+            before_pt,
+            after_pt,
+            bold,
+            italic,
+            align
+        );
+    }
+}
+
+pub struct ResolvedStyles {
+    pub body: Style,
+    pub headings: Vec<Style>,
+    pub structural_heading: Style,
+    pub table: Style,
+    pub caption: Style,
+    pub footnote: Style,
+    pub bibliography: Style,
+    pub named: BTreeMap<String, Style>,
+}
+
+impl ResolvedStyles {
+    pub fn heading(&self, level: u8) -> &Style {
+        &self.headings[usize::from(level - 1)]
+    }
+}
+
+impl Project {
+    pub fn load(path: &Path) -> Result<Self> {
+        let project: Self = read_yaml(path)?;
+        if project.title.trim().is_empty() || project.files.is_empty() {
+            return Err("в project.yaml обязательны непустые title и files".into());
+        }
+        if !(1..=9).contains(&project.contents.depth) {
+            return Err("contents.depth должен быть от 1 до 9".into());
+        }
+        let margins = &project.page.margins_mm;
+        let (width, height) = project.page.format.dimensions_mm();
+        if [margins.top, margins.right, margins.bottom, margins.left]
+            .into_iter()
+            .any(|value| !value.is_finite() || value < 0.0)
+            || width - margins.left - margins.right < 25.0
+            || height - margins.top - margins.bottom < 25.0
+        {
+            return Err(
+                "поля страницы должны оставлять область текста не меньше 25 × 25 мм".into(),
+            );
+        }
+        Ok(project)
+    }
+
+    pub fn resolve_styles(&self, root: &Path) -> Result<ResolvedStyles> {
+        let mut body = Style::default();
+        self.styles.body.apply(&mut body);
+        let mut heading = Style {
+            bold: true,
+            align: Align::Left,
+            before_pt: 12.0,
+            after_pt: 6.0,
+            ..body.clone()
+        };
+        let headings = (1..=9)
+            .map(|level| {
+                let mut style = heading.clone();
+                if let Some(patch) = self.styles.headings.get(&level) {
+                    patch.apply(&mut style);
+                }
+                style
+            })
+            .collect::<Vec<_>>();
+        if self
+            .styles
+            .headings
+            .keys()
+            .any(|key| !(1..=9).contains(key))
+        {
+            return Err("номера стилей заголовков должны быть от 1 до 9".into());
+        }
+
+        heading.align = Align::Center;
+        heading.first_line_mm = 0.0;
+        heading.before_pt = 0.0;
+        self.styles.structural_heading.apply(&mut heading);
+
+        let compact_style = Style {
+            size_pt: 12.0,
+            line_spacing: 1.0,
+            first_line_mm: 0.0,
+            align: Align::Left,
+            ..body.clone()
+        };
+        let mut table = compact_style.clone();
+        let mut caption = Style {
+            align: Align::Center,
+            ..compact_style.clone()
+        };
+        let mut footnote = compact_style;
+        let mut bibliography = body.clone();
+        self.styles.table.apply(&mut table);
+        self.styles.caption.apply(&mut caption);
+        self.styles.footnote.apply(&mut footnote);
+        self.styles.bibliography.apply(&mut bibliography);
+
+        let mut named = BTreeMap::new();
+        for file in &self.style_files {
+            let patches: BTreeMap<String, StylePatch> = read_yaml(&root.join(file))?;
+            for (name, patch) in patches {
+                if !valid_key(&name) || named.contains_key(&name) {
+                    return Err(format!(
+                        "{}: недопустимое или повторное имя стиля {name:?}",
+                        file.display()
+                    )
+                    .into());
+                }
+                let mut style = body.clone();
+                patch.apply(&mut style);
+                named.insert(name, style);
+            }
+        }
+        let (width, height) = self.page.format.dimensions_mm();
+        let text_width = width - self.page.margins_mm.left - self.page.margins_mm.right;
+        let text_height_pt = pt(height - self.page.margins_mm.top - self.page.margins_mm.bottom);
+        for (name, style) in [
+            ("body", &body),
+            ("structural_heading", &heading),
+            ("table", &table),
+            ("caption", &caption),
+            ("footnote", &footnote),
+            ("bibliography", &bibliography),
+        ]
+        .into_iter()
+        .chain(headings.iter().map(|style| ("headings", style)))
+        .chain(named.iter().map(|(name, style)| (name.as_str(), style)))
+        {
+            if style.font.trim().is_empty()
+                || style.font.contains('\0')
+                || !style.size_pt.is_finite()
+                || !(1.0..=163.0).contains(&style.size_pt)
+                || !style.line_spacing.is_finite()
+                || !(0.5..=4.0).contains(&style.line_spacing)
+                || !(0.0..text_width).contains(&style.first_line_mm)
+                || !(0.0..text_height_pt).contains(&style.before_pt)
+                || !(0.0..text_height_pt).contains(&style.after_pt)
+            {
+                return Err(format!("стиль {name:?} содержит недопустимые параметры").into());
+            }
+        }
+        Ok(ResolvedStyles {
+            body,
+            headings,
+            structural_heading: heading,
+            table,
+            caption,
+            footnote,
+            bibliography,
+            named,
+        })
+    }
+}
+
+pub fn pt(mm: f64) -> f64 {
+    mm * 72.0 / 25.4
+}
+
+pub fn read_yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let source = read_text(path)?;
+    serde_yaml_ng::from_str(&source).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+pub fn valid_key(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_-:.".contains(ch))
+}
