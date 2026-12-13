@@ -9,6 +9,8 @@ use cairo::Context;
 use pangocairo::{functions, pango};
 use std::ops::Range;
 
+const LINE_SEPARATOR: &str = "\u{2028}";
+
 pub fn units(points: f64) -> i32 {
     (points * f64::from(pango::SCALE)).round() as i32
 }
@@ -73,21 +75,45 @@ impl Typesetter<'_> {
         });
         layout.set_justify(style.align == Align::Justify);
 
+        // Pango сохраняет отступ только у первой строки абзаца с U+2028,
+        // но растягивает строку перед этим символом при выключке по ширине.
+        // Для таких строк берём те же переносы из раскладки без выключки.
+        let ragged_layout = (style.align == Align::Justify && input.text.contains(LINE_SEPARATOR))
+            .then(|| {
+                let ragged = layout.copy();
+                ragged.set_justify(false);
+                ragged
+            });
+        let mut ragged_iter = ragged_layout.as_ref().map(pango::Layout::iter);
         let mut lines = Vec::new();
         let mut iter = layout.iter();
         loop {
             let item = iter
                 .line_readonly()
                 .expect("Pango возвращает строку для любого текста");
-            let (_, logical) = iter.line_extents();
             let start = item.start_index();
             let end = start + item.length();
+            let (item, logical, baseline, line_layout) =
+                match ragged_layout.as_ref().zip(ragged_iter.as_mut()) {
+                    Some((ragged_layout, ragged))
+                        if input.text[start as usize..end as usize].ends_with(LINE_SEPARATOR)
+                            || input.text[end as usize..].starts_with(LINE_SEPARATOR) =>
+                    {
+                        (
+                            ragged.line_readonly().expect("строка без выключки"),
+                            ragged.line_extents().1,
+                            ragged.baseline(),
+                            ragged_layout,
+                        )
+                    }
+                    _ => (item, iter.line_extents().1, iter.baseline(), &layout),
+                };
             let range = start..end;
             let height = points(logical.height());
             let line_height = height * style.line_spacing.max(1.0);
             let line = Line {
                 height: line_height,
-                baseline: points(iter.baseline() - logical.y()) + (line_height - height) / 2.0,
+                baseline: points(baseline - logical.y()) + (line_height - height) / 2.0,
                 offset: points(logical.x()),
                 width: points(logical.width()),
                 formulas: input
@@ -112,11 +138,14 @@ impl Typesetter<'_> {
                     .map(|(_, number, note)| self.note(*number, note, width))
                     .collect::<Result<_>>()?,
                 item,
-                _layout: layout.clone(),
+                _layout: line_layout.clone(),
             };
             lines.push(line);
             if !iter.next_line() {
                 break;
+            }
+            if let Some(ragged) = &mut ragged_iter {
+                ragged.next_line();
             }
         }
         Ok(Paragraph {
@@ -131,6 +160,9 @@ impl Typesetter<'_> {
             let start = text.index();
             match node {
                 Inline::Text(value) => text.push(value),
+                // Pango начинает новую строку внутри того же абзаца,
+                // поэтому отступ первой строки не повторяется.
+                Inline::LineBreak => text.push(LINE_SEPARATOR),
                 Inline::Bold(children) => {
                     self.inline(
                         text,

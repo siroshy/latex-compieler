@@ -1,5 +1,9 @@
 //! Разбор текстовых файлов с сохранением строк для сообщений об ошибках.
 
+mod lists;
+
+pub use lists::{BULLET, List, ListKind};
+
 use crate::config::valid_key;
 use crate::math::{self, Math};
 use crate::{Result, read_text};
@@ -8,6 +12,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub enum Inline {
     Text(String),
+    LineBreak,
     Bold(Vec<Inline>),
     Italic(Vec<Inline>),
     Reference(String),
@@ -49,6 +54,7 @@ pub enum SourceBlock {
         caption: Vec<Inline>,
         label: String,
     },
+    List(List),
     PageBreak,
 }
 
@@ -168,9 +174,13 @@ impl Parser<'_> {
                 match group(&mut tail)? {
                     "equation" => self.equation(tail)?,
                     "table" => self.table(tail)?,
+                    "itemize" => SourceBlock::List(self.list(ListKind::Itemize, tail)?),
+                    "enumerate" => SourceBlock::List(self.list(ListKind::Enumerate, tail)?),
                     name => return Err(format!("неизвестное окружение {name:?}").into()),
                 }
             }
+            Some("item") => return Err(r"\item вне списка".into()),
+            Some("end") => return Err(r"\end вне окружения".into()),
             _ => {
                 let mut paragraph = text.to_owned();
                 while let Some(next) = self.lines.get(self.current).map(|line| line.trim()) {
@@ -181,10 +191,15 @@ impl Parser<'_> {
                     paragraph.push_str(next);
                     self.current += 1;
                 }
-                SourceBlock::Paragraph {
-                    text: parse_inline(&paragraph, true, 0)?,
-                    style: None,
+                // Один фрагмент исходника может содержать несколько абзацев,
+                // если автор завершил их командами \par в строке с текстом.
+                for text in parse_paragraphs(&paragraph)? {
+                    self.blocks.push(Located {
+                        line,
+                        kind: SourceBlock::Paragraph { text, style: None },
+                    });
                 }
+                return Ok(());
             }
         };
         self.blocks.push(Located { line, kind });
@@ -310,6 +325,7 @@ fn is_block(text: &str) -> bool {
                 | "structsection"
                 | "begin"
                 | "end"
+                | "item"
                 | "label"
                 | "pagebreak"
                 | "newpage"
@@ -325,7 +341,32 @@ fn command_name(mut text: &str) -> Option<&str> {
         .flatten()
 }
 
+fn parse_paragraphs(mut input: &str) -> Result<Vec<Vec<Inline>>> {
+    let mut paragraphs = Vec::new();
+    loop {
+        input = input.trim_start_matches([' ', '\t']);
+        if input.is_empty() {
+            return Ok(paragraphs);
+        }
+        let paragraph = parse_span(&mut input, true, 0, true)?;
+        if !paragraph.is_empty() {
+            paragraphs.push(paragraph);
+        }
+    }
+}
+
 fn parse_inline(mut input: &str, notes: bool, depth: usize) -> Result<Vec<Inline>> {
+    parse_span(&mut input, notes, depth, false)
+}
+
+// Блочный разбор останавливается на \par только на верхнем уровне текста.
+// Аргументы выделения, сноски и формулы разбираются по своим правилам.
+fn parse_span(
+    input: &mut &str,
+    notes: bool,
+    depth: usize,
+    stop_at_par: bool,
+) -> Result<Vec<Inline>> {
     if depth > 64 {
         return Err("слишком глубокая вложенность команд текста".into());
     }
@@ -333,25 +374,35 @@ fn parse_inline(mut input: &str, notes: bool, depth: usize) -> Result<Vec<Inline
     let mut text = String::new();
     while !input.is_empty() {
         if input.starts_with('\\') {
-            let name = control(&mut input)?;
+            let name = control(input)?;
             if let Some(literal) = escaped_character(name) {
                 text.push(literal);
                 continue;
             }
+            if stop_at_par && name == "par" {
+                text.truncate(text.trim_end_matches([' ', '\t']).len());
+                break;
+            }
             flush_text(&mut text, &mut items);
-            let argument = group(&mut input).map_err(|error| format!("после \\{name}: {error}"))?;
+            let mut argument = || group(input).map_err(|error| format!("после \\{name}: {error}"));
             let node = match name {
-                "textbf" => Inline::Bold(parse_inline(argument, notes, depth + 1)?),
-                "emph" | "textit" => Inline::Italic(parse_inline(argument, notes, depth + 1)?),
-                "ref" => Inline::Reference(key(argument)?.to_owned()),
+                "newline" => {
+                    // Пробелы после управляющего слова отделяют его от
+                    // следующего текста и не переходят в начало новой строки.
+                    *input = input.trim_start_matches([' ', '\t']);
+                    Inline::LineBreak
+                }
+                "textbf" => Inline::Bold(parse_inline(argument()?, notes, depth + 1)?),
+                "emph" | "textit" => Inline::Italic(parse_inline(argument()?, notes, depth + 1)?),
+                "ref" => Inline::Reference(key(argument()?)?.to_owned()),
                 "cite" => Inline::Cite(
-                    argument
+                    argument()?
                         .split(',')
                         .map(|item| key(item.trim()).map(str::to_owned))
                         .collect::<Result<_>>()?,
                 ),
                 "footnote" if notes => {
-                    let content = parse_inline(argument, false, depth + 1)?;
+                    let content = parse_inline(argument()?, false, depth + 1)?;
                     if content.is_empty() {
                         return Err("пустая сноска".into());
                     }
@@ -365,11 +416,11 @@ fn parse_inline(mut input: &str, notes: bool, depth: usize) -> Result<Vec<Inline
             flush_text(&mut text, &mut items);
             let end = unescaped(next, '$').ok_or("не закрыта встроенная формула $...$")?;
             items.push(Inline::Math(math::parse(&next[..end])?));
-            input = &next[end + 1..];
+            *input = &next[end + 1..];
         } else {
             let ch = input.chars().next().expect("непустая строка");
             text.push(if ch == '~' { '\u{a0}' } else { ch });
-            input = &input[ch.len_utf8()..];
+            *input = &input[ch.len_utf8()..];
         }
     }
     flush_text(&mut text, &mut items);

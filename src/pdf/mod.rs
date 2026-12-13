@@ -1,5 +1,6 @@
 //! Разбиение документа на страницы и отрисовка рассчитанного PDF.
 
+mod lists;
 mod text;
 
 use crate::Result;
@@ -221,6 +222,7 @@ impl<'a> Layout<'a> {
                 let paragraph = self.text.layout(content, style, self.width)?;
                 self.paragraph(paragraph, None, 0.0)?;
             }
+            BlockKind::List(list) => self.list(list)?,
             BlockKind::Equation { math, target } => {
                 let mut style = doc.styles.caption.clone();
                 style.first_line_mm = 0.0;
@@ -370,6 +372,17 @@ impl<'a> Layout<'a> {
         destination: Option<String>,
         keep: f64,
     ) -> Result<()> {
+        self.place_paragraph(paragraph, destination, keep, 0.0, None)
+    }
+
+    fn place_paragraph(
+        &mut self,
+        paragraph: Paragraph,
+        destination: Option<String>,
+        keep: f64,
+        indent: f64,
+        mut marker: Option<Line>,
+    ) -> Result<()> {
         let first = &paragraph.lines[0];
         let notes = first.notes.iter().map(Paragraph::height).sum::<f64>();
         let required = first.height + paragraph.before;
@@ -385,7 +398,14 @@ impl<'a> Layout<'a> {
         for line in paragraph.lines {
             let notes = line.notes.iter().map(Paragraph::height).sum();
             self.ensure(line.height, notes)?;
-            self.line(line, self.left);
+            if let Some(marker) = marker.take() {
+                // Маркер следует за первой строкой даже при переносе
+                // пункта на следующую страницу из-за сноски.
+                let y = self.page().y + line.baseline - marker.baseline;
+                let x = self.left;
+                self.page_mut().objects.push(Draw::Line(marker, x, y));
+            }
+            self.line(line, self.left + indent);
         }
         self.page_mut().y += paragraph.after;
         Ok(())

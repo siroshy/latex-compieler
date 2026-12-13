@@ -1,5 +1,8 @@
 //! Упаковка структуры документа в OOXML с редактируемыми полями Word.
 
+mod lists;
+
+use self::lists::ListNumbering;
 use crate::Result;
 use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
@@ -20,6 +23,7 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
         document,
         notes: Vec::new(),
         images: Vec::new(),
+        list_numbering: Vec::new(),
         page_width: text_width(document),
     };
     let body = writer.body()?;
@@ -30,6 +34,7 @@ struct Word<'a> {
     document: &'a Document,
     notes: Vec<(usize, String)>,
     images: Vec<Vec<u8>>,
+    list_numbering: Vec<ListNumbering>,
     page_width: f64,
 }
 
@@ -87,6 +92,10 @@ impl Word<'_> {
                         .map_or_else(|| "Normal".to_owned(), |name| format!("Named_{name}"));
                     let text = self.inlines(text, false, false);
                     paragraph(&mut out, &style, new_page, None, &text);
+                    new_page = false;
+                }
+                BlockKind::List(list) => {
+                    self.list(&mut out, list, new_page);
                     new_page = false;
                 }
                 BlockKind::Equation { math, target } => {
@@ -281,6 +290,7 @@ impl Word<'_> {
         for node in nodes {
             match node {
                 Inline::Text(text) => out.push_str(&run(text, formatting)),
+                Inline::LineBreak => out.push_str("<w:r><w:br/></w:r>"),
                 Inline::Bold(children) => out.push_str(&self.inlines(children, true, italic)),
                 Inline::Italic(children) => out.push_str(&self.inlines(children, bold, true)),
                 Inline::Math(math) => out.push_str(&equation(math)),
@@ -339,7 +349,7 @@ impl Word<'_> {
             "Numbering",
             "numbering",
             "numbering",
-            &numbering(doc),
+            &numbering(doc, &self.list_numbering),
             &mut relationships,
             &mut types,
         )?;
@@ -598,9 +608,11 @@ fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) 
     ).unwrap();
 }
 
-fn numbering(doc: &Document) -> String {
+const HEADING_NUMBERING_ID: usize = 1;
+
+fn numbering(doc: &Document, list_numbering: &[ListNumbering]) -> String {
     let mut out = format!(
-        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="multilevel"/>"#
+        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="{HEADING_NUMBERING_ID}"><w:multiLevelType w:val="multilevel"/>"#
     );
     for index in 0..9 {
         let number = (1..=index + 1)
@@ -610,10 +622,33 @@ fn numbering(doc: &Document) -> String {
         let indent = twips(pt(doc.styles.heading(index + 1).first_line_mm));
         write!(out, r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="space"/><w:lvlText w:val="{number}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="0" w:firstLine="{indent}"/></w:pPr></w:lvl>"#).unwrap();
     }
-    out.push_str(
-        r#"</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
-    );
+    out.push_str("</w:abstractNum>");
+    // В части numbering сначала идут определения, затем их экземпляры.
+    for (index, definition) in list_numbering.iter().enumerate() {
+        definition.write_definition(&mut out, lists::numbering_id(index));
+    }
+    write_numbering_instance(&mut out, HEADING_NUMBERING_ID);
+    for index in 0..list_numbering.len() {
+        write_numbering_instance(&mut out, lists::numbering_id(index));
+    }
+    out.push_str("</w:numbering>");
     out
+}
+
+fn write_numbering_instance(out: &mut String, id: usize) {
+    write!(
+        out,
+        r#"<w:num w:numId="{id}"><w:abstractNumId w:val="{id}"/></w:num>"#
+    )
+    .unwrap();
+}
+
+fn write_numbering_properties(out: &mut String, id: usize, level: u8) {
+    write!(
+        out,
+        r#"<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{id}"/></w:numPr>"#,
+    )
+    .unwrap();
 }
 
 fn paragraph(out: &mut String, style: &str, page_break: bool, numbering: Option<u8>, text: &str) {
@@ -622,12 +657,7 @@ fn paragraph(out: &mut String, style: &str, page_break: bool, numbering: Option<
         out.push_str("<w:pageBreakBefore/>");
     }
     if let Some(level) = numbering {
-        write!(
-            out,
-            r#"<w:numPr><w:ilvl w:val="{}"/><w:numId w:val="1"/></w:numPr>"#,
-            level - 1
-        )
-        .unwrap();
+        write_numbering_properties(out, HEADING_NUMBERING_ID, level - 1);
     }
     write!(out, "</w:pPr>{text}</w:p>").unwrap();
 }

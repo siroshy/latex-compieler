@@ -2,7 +2,7 @@
 
 use crate::Result;
 use crate::config::{Project, ResolvedStyles, read_yaml, valid_key};
-use crate::markup::{self, Cell, Inline, SourceBlock};
+use crate::markup::{self, Cell, Inline, List, SourceBlock};
 use crate::math::Math;
 use image::{DynamicImage, ImageFormat, ImageReader};
 use serde::Deserialize;
@@ -46,6 +46,7 @@ pub enum BlockKind {
         caption: Vec<Inline>,
         target: Target,
     },
+    List(List),
     PageBreak,
 }
 
@@ -290,6 +291,7 @@ impl Assembly {
                     target,
                 }
             }
+            SourceBlock::List(list) => BlockKind::List(list),
             SourceBlock::PageBreak => BlockKind::PageBreak,
         })
     }
@@ -334,6 +336,11 @@ impl Validation<'_> {
     fn block(&mut self, block: &mut BlockKind) -> Result<()> {
         match block {
             BlockKind::Paragraph { text, .. } => self.inlines(text)?,
+            BlockKind::List(list) => {
+                for text in list.items.iter_mut().flat_map(|item| &mut item.paragraphs) {
+                    self.inlines(text)?;
+                }
+            }
             BlockKind::Figure { caption, .. } => self.inlines(caption)?,
             BlockKind::Table { rows, caption, .. } => {
                 self.inlines(caption)?;
@@ -379,7 +386,7 @@ impl Validation<'_> {
                         });
                     }
                 }
-                Inline::Text(_) | Inline::Math(_) => {}
+                Inline::Text(_) | Inline::Math(_) | Inline::LineBreak => {}
             }
         }
         Ok(())
