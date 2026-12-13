@@ -94,6 +94,10 @@ fn atom(input: &mut &str, depth: usize) -> Result<Math> {
     }))
 }
 
+pub fn is_builtin_command(name: &str) -> bool {
+    matches!(name, "frac" | "sqrt" | "text") || symbol(name).is_some()
+}
+
 fn symbol(name: &str) -> Option<&'static str> {
     Some(match name {
         "alpha" => "α",

@@ -19,6 +19,8 @@ pub struct Project {
     pub contents: Contents,
     pub files: Vec<Source>,
     #[serde(default)]
+    pub definitions: Vec<PathBuf>,
+    #[serde(default)]
     pub styles: Styles,
     #[serde(default)]
     pub style_files: Vec<PathBuf>,
