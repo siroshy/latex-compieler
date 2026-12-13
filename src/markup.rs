@@ -59,6 +59,7 @@ pub enum SourceBlock {
         label: String,
     },
     List(List),
+    Bibliography,
     PageBreak,
 }
 
@@ -134,6 +135,12 @@ impl Parser<'_> {
                 control(&mut tail)?;
                 require_empty(tail)?;
                 SourceBlock::PageBreak
+            }
+            Some("printbibliography") => {
+                let mut tail = text;
+                control(&mut tail)?;
+                require_empty(tail)?;
+                SourceBlock::Bibliography
             }
             Some("style") => {
                 let mut tail = text;
@@ -326,6 +333,7 @@ fn is_block_command(name: &str) -> bool {
             | "label"
             | "pagebreak"
             | "newpage"
+            | "printbibliography"
             | "figure"
             | "style"
     )

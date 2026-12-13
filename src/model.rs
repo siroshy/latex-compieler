@@ -1,11 +1,12 @@
 //! Общая модель документа с разрешёнными стилями, метками и нумерацией.
 
+mod bibliography;
+
 use crate::Result;
-use crate::config::{Project, ResolvedStyles, read_yaml, valid_key};
+use crate::config::{Project, ResolvedStyles};
 use crate::markup::{self, Cell, Inline, List, SourceBlock};
 use crate::math::Math;
 use image::{DynamicImage, ImageFormat, ImageReader};
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,7 @@ pub struct Document {
     pub references: BTreeMap<String, Target>,
     pub citations: BTreeMap<String, usize>,
     pub bibliography: Vec<BibliographyEntry>,
+    bibliography_in_source: bool,
 }
 
 pub struct Block {
@@ -47,6 +49,7 @@ pub enum BlockKind {
         target: Target,
     },
     List(List),
+    Bibliography,
     PageBreak,
 }
 
@@ -79,12 +82,6 @@ impl Target {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BibliographyFile {
-    sources: BTreeMap<String, String>,
-}
-
 pub struct BibliographyEntry {
     pub number: usize,
     pub description: String,
@@ -95,20 +92,17 @@ impl Document {
         let project = Project::load(path)?;
         let root = path.parent().unwrap_or_else(|| Path::new("."));
         let styles = project.resolve_styles(root)?;
-        let sources = if let Some(file) = &project.bibliography {
-            let bibliography: BibliographyFile = read_yaml(&root.join(file))?;
-            for (key, description) in &bibliography.sources {
-                if !valid_key(key)
-                    || description.trim().is_empty()
-                    || description.chars().any(char::is_control)
-                {
-                    return Err(format!("недопустимая запись библиографии {key:?}").into());
-                }
-            }
-            bibliography.sources
-        } else {
-            BTreeMap::new()
-        };
+        let sources_in_order = project
+            .bibliography
+            .as_ref()
+            .map(|file| bibliography::load(&root.join(file)))
+            .transpose()?;
+        let sources = sources_in_order.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|(key, description)| (key.as_str(), description.as_str()))
+                .collect::<BTreeMap<_, _>>()
+        });
 
         // Файлы определений читаются до текста и в порядке манифеста.
         // Та же таблица сохраняется между главами в порядке их подключения.
@@ -142,9 +136,10 @@ impl Document {
         // Второй проход проверяет ссылки и нумерует источники и сноски по первому появлению.
         let mut validation = Validation {
             references: &assembly.references,
-            sources: &sources,
+            sources: sources.as_ref(),
             citations: BTreeMap::new(),
             bibliography: Vec::new(),
+            bibliography_in_source: false,
             footnotes: 0,
         };
         for block in &mut assembly.blocks {
@@ -152,14 +147,28 @@ impl Document {
                 .block(&mut block.kind)
                 .map_err(|error| format!("{}:{}: {error}", block.origin.display(), block.line))?;
         }
+        // Сначала сохраняем номера всех цитат, даже если они стоят после
+        // списка. Остальным записям назначаем номера в порядке файла YAML.
+        if validation.bibliography_in_source
+            && let Some(entries) = &sources_in_order
+        {
+            for (key, _) in entries {
+                validation.cite(key)?;
+            }
+        }
         Ok(Self {
             project,
             styles,
             blocks: assembly.blocks,
             citations: validation.citations,
             bibliography: validation.bibliography,
+            bibliography_in_source: validation.bibliography_in_source,
             references: assembly.references,
         })
+    }
+
+    pub fn has_automatic_bibliography(&self) -> bool {
+        !self.bibliography_in_source && !self.bibliography.is_empty()
     }
 
     pub fn headings(&self) -> impl Iterator<Item = &Heading> {
@@ -299,6 +308,7 @@ impl Assembly {
                 }
             }
             SourceBlock::List(list) => BlockKind::List(list),
+            SourceBlock::Bibliography => BlockKind::Bibliography,
             SourceBlock::PageBreak => BlockKind::PageBreak,
         })
     }
@@ -333,9 +343,10 @@ fn load_figure(path: &Path) -> Result<DynamicImage> {
 
 struct Validation<'a> {
     references: &'a BTreeMap<String, Target>,
-    sources: &'a BTreeMap<String, String>,
+    sources: Option<&'a BTreeMap<&'a str, &'a str>>,
     citations: BTreeMap<String, usize>,
     bibliography: Vec<BibliographyEntry>,
+    bibliography_in_source: bool,
     footnotes: usize,
 }
 
@@ -354,6 +365,17 @@ impl Validation<'_> {
                 for cell in rows.iter_mut().flatten() {
                     self.inlines(cell)?;
                 }
+            }
+            BlockKind::Bibliography => {
+                if self.sources.is_none() {
+                    return Err(
+                        r"для \printbibliography укажите bibliography в project.yaml".into(),
+                    );
+                }
+                if self.bibliography_in_source {
+                    return Err(r"\printbibliography допускается один раз в документе".into());
+                }
+                self.bibliography_in_source = true;
             }
             _ => {}
         }
@@ -378,24 +400,29 @@ impl Validation<'_> {
                     let mut unique = BTreeSet::new();
                     keys.retain(|key| unique.insert(key.clone()));
                     for key in keys {
-                        if self.citations.contains_key(key) {
-                            continue;
-                        }
-                        let description = self
-                            .sources
-                            .get(key)
-                            .ok_or_else(|| format!("неизвестный источник {key:?}"))?;
-                        let number = self.bibliography.len() + 1;
-                        self.citations.insert(key.clone(), number);
-                        self.bibliography.push(BibliographyEntry {
-                            number,
-                            description: description.clone(),
-                        });
+                        self.cite(key)?;
                     }
                 }
                 Inline::Text(_) | Inline::Math(_) | Inline::LineBreak => {}
             }
         }
+        Ok(())
+    }
+
+    fn cite(&mut self, key: &str) -> Result<()> {
+        if self.citations.contains_key(key) {
+            return Ok(());
+        }
+        let description = self
+            .sources
+            .and_then(|sources| sources.get(key))
+            .ok_or_else(|| format!("неизвестный источник {key:?}"))?;
+        let number = self.bibliography.len() + 1;
+        self.citations.insert(key.to_owned(), number);
+        self.bibliography.push(BibliographyEntry {
+            number,
+            description: (*description).to_owned(),
+        });
         Ok(())
     }
 }

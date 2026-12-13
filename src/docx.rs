@@ -57,7 +57,9 @@ impl Word<'_> {
             .headings()
             .filter(|h| h.level <= doc.project.contents.depth)
             .collect();
-        if doc.project.contents.enabled && (!headings.is_empty() || !doc.bibliography.is_empty()) {
+        if doc.project.contents.enabled
+            && (!headings.is_empty() || doc.has_automatic_bibliography())
+        {
             self.contents(&mut out, new_page, &headings);
             new_page = true;
         }
@@ -93,6 +95,13 @@ impl Word<'_> {
                     let text = self.inlines(text, false, false);
                     paragraph(&mut out, &style, new_page, None, &text);
                     new_page = false;
+                }
+                BlockKind::Bibliography => {
+                    // Пустой список не должен поглощать отложенный разрыв страницы.
+                    if !doc.bibliography.is_empty() {
+                        self.bibliography_entries(&mut out, new_page);
+                        new_page = false;
+                    }
                 }
                 BlockKind::List(list) => {
                     self.list(&mut out, list, new_page);
@@ -144,21 +153,14 @@ impl Word<'_> {
                 }
             }
         }
-        if !doc.bibliography.is_empty() {
+        if doc.has_automatic_bibliography() {
             let title = anchor_named(
                 doc.blocks.len() + 1,
                 "Bibliography",
                 &run(BIBLIOGRAPHY_TITLE, ""),
             );
             paragraph(&mut out, "StructuralOutline", true, None, &title);
-            for entry in &doc.bibliography {
-                let text = anchor_named(
-                    doc.blocks.len() + 1 + entry.number,
-                    &format!("Source{}", entry.number),
-                    &run(&format!("{} {}", entry.number, entry.description), ""),
-                );
-                paragraph(&mut out, "Bibliography", false, None, &text);
-            }
+            self.bibliography_entries(&mut out, false);
         }
         let page = &doc.project.page;
         let (width, height) = page.format.dimensions_mm();
@@ -185,6 +187,18 @@ impl Word<'_> {
             twips(pt(m.bottom)), twips(pt(m.left)), twips(pt(m.top * 0.45)), twips(pt(m.bottom * 0.45))
         ).unwrap();
         Ok(out)
+    }
+
+    fn bibliography_entries(&self, out: &mut String, mut new_page: bool) {
+        for entry in &self.document.bibliography {
+            let text = anchor_named(
+                self.document.blocks.len() + 1 + entry.number,
+                &format!("Source{}", entry.number),
+                &run(&format!("{} {}", entry.number, entry.description), ""),
+            );
+            paragraph(out, "Bibliography", new_page, None, &text);
+            new_page = false;
+        }
     }
 
     fn contents(&self, out: &mut String, new_page: bool, headings: &[&Heading]) {
@@ -215,7 +229,7 @@ impl Word<'_> {
             );
             start.clear();
         }
-        if !self.document.bibliography.is_empty() {
+        if self.document.has_automatic_bibliography() {
             let title = run(BIBLIOGRAPHY_TITLE, "");
             let title = hyperlink("Bibliography", &title);
             paragraph(out, "TOC1", false, None, &format!("{start}{title}"));

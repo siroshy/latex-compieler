@@ -218,3 +218,105 @@ fn expands_custom_commands_from_files_and_document_in_order() {
         assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
     }
 }
+
+#[test]
+fn prints_yaml_bibliography_in_source_with_the_same_citation_numbers() {
+    let output = std::env::temp_dir().join(format!(
+        "latex-compiler-bibliography-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Библиография\nbibliography: references.yaml\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("references.yaml"),
+        "sources:\n  zulu: Первая работа без цитаты\n  base: Первая цитата\n  later: Вторая цитата\n  alpha: Вторая работа без цитаты\n",
+    )
+    .unwrap();
+    let text = r"\section{До списка}
+Ссылка \cite{base}.
+\structsection{Литература}
+\printbibliography
+\section{После списка}
+Ещё ссылка \cite{later}.
+";
+    fs::write(output.join("text.tex"), text).unwrap();
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let explicit = command(&["build", "--out-dir", "explicit"]);
+    let explicit_docx = fs::read(output.join("explicit/project.docx"));
+    let explicit_pdf = fs::read(output.join("explicit/project.pdf"));
+    fs::write(
+        output.join("text.tex"),
+        text.replace(r"\printbibliography", ""),
+    )
+    .unwrap();
+    let automatic = command(&["build", "--format", "docx", "--out-dir", "automatic"]);
+    let automatic_docx = fs::read(output.join("automatic/project.docx"));
+    fs::write(
+        output.join("text.tex"),
+        format!("{text}\\printbibliography\n"),
+    )
+    .unwrap();
+    let duplicate = command(&["check"]);
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+    for build in [explicit, automatic] {
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+    }
+    assert!(explicit_pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&explicit_docx.unwrap());
+    let mut previous = body.find(r#"w:name="Target2""#).unwrap();
+    for (number, description) in [
+        (1, "Первая цитата"),
+        (2, "Вторая цитата"),
+        (3, "Первая работа без цитаты"),
+        (4, "Вторая работа без цитаты"),
+    ] {
+        let entry = format!(">{number} {description}</w:t>");
+        let position = body.find(&entry).unwrap();
+        assert!(position > previous, "нарушен порядок записей {entry}");
+        assert_eq!(body.matches(&entry).count(), 1);
+        assert!(body.contains(&format!(r#"w:name="Source{number}""#)));
+        previous = position;
+    }
+    assert!(previous < body.find(">Ещё ссылка ").unwrap());
+    assert!(body.contains(r#"w:anchor="Source1"><w:r><w:t xml:space="preserve">1</w:t>"#));
+    assert!(body.contains(r#"w:anchor="Source2"><w:r><w:t xml:space="preserve">2</w:t>"#));
+    assert!(!body.contains("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"));
+
+    let body = document_xml(&automatic_docx.unwrap());
+    assert!(body.contains("СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ"));
+    assert!(body.contains(">1 Первая цитата</w:t>"));
+    assert!(body.contains(">2 Вторая цитата</w:t>"));
+    assert!(!body.contains("работа без цитаты"));
+
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr)
+            .contains(r"text.tex:7: \printbibliography допускается один раз")
+    );
+}
+
+fn document_xml(bytes: &[u8]) -> String {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut body = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut body)
+        .unwrap();
+    body
+}
