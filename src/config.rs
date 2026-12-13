@@ -5,6 +5,8 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub const LIST_INDENT_MM: f64 = 10.0;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
