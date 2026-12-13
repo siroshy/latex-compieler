@@ -99,18 +99,14 @@ impl Definitions {
             declared_here = true;
         }
 
-        let original_line = input.split('\n').next().unwrap_or_default();
-        let text = if definitions_only {
-            if !original_line.trim().is_empty() {
-                return Err(
-                    "в файле definitions ожидается объявление пользовательской команды".into(),
-                );
-            }
-            *input = &input[original_line.len()..];
-            None
-        } else if declared_here && original_line.trim().is_empty() {
-            // Отдельное объявление не создаёт абзац и не разрывает соседние строки.
-            *input = &input[original_line.len()..];
+        let remaining_line = input.split('\n').next().unwrap_or_default();
+        let has_text = !remaining_line.trim().is_empty();
+        if definitions_only && has_text {
+            return Err("в файле definitions ожидается объявление пользовательской команды".into());
+        }
+
+        let text = if definitions_only || (declared_here && !has_text) {
+            *input = &input[remaining_line.len()..];
             None
         } else {
             let mut output = Expanded::default();
