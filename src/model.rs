@@ -167,6 +167,10 @@ fn level_shift(blocks: &[markup::Located], level: Option<u8>) -> Result<i16> {
     if !(1..=9).contains(&level) {
         return Err("уровень подключения должен быть от 1 до 9".into());
     }
+    // Пустая заготовка не содержит заголовков, которые нужно сдвигать.
+    if blocks.is_empty() {
+        return Ok(0);
+    }
     let first = blocks.iter().find_map(|block| match block.kind {
         SourceBlock::Heading {
             level,
