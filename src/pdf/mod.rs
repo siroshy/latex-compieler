@@ -107,7 +107,9 @@ impl<'a> Layout<'a> {
             .headings()
             .filter(|h| h.level <= doc.project.contents.depth)
             .collect();
-        if doc.project.contents.enabled && (!headings.is_empty() || !doc.bibliography.is_empty()) {
+        if doc.project.contents.enabled
+            && (!headings.is_empty() || doc.has_automatic_bibliography())
+        {
             self.contents(&headings)?;
             self.new_page();
         }
@@ -115,7 +117,7 @@ impl<'a> Layout<'a> {
             self.block(&block.kind)
                 .map_err(|error| format!("{}:{}: {error}", block.origin.display(), block.line))?;
         }
-        if !doc.bibliography.is_empty() {
+        if doc.has_automatic_bibliography() {
             self.new_page();
             let paragraph = self.text.layout(
                 Text::plain(BIBLIOGRAPHY_TITLE),
@@ -123,16 +125,22 @@ impl<'a> Layout<'a> {
                 self.width,
             )?;
             self.paragraph(paragraph, Some("Bibliography".into()), 0.0)?;
-            for item in &doc.bibliography {
-                let body = Text::plain(&format!("{} {}", item.number, item.description));
-                let paragraph = self
-                    .text
-                    .layout(body, &doc.styles.bibliography, self.width)?;
-                self.paragraph(paragraph, Some(format!("Source{}", item.number)), 0.0)?;
-            }
+            self.bibliography_entries()?;
         }
         if self.pages.len() > 1 && self.page().objects.is_empty() {
             self.pages.pop();
+        }
+        Ok(())
+    }
+
+    fn bibliography_entries(&mut self) -> Result<()> {
+        let doc = self.text.document;
+        for entry in &doc.bibliography {
+            let body = Text::plain(&format!("{} {}", entry.number, entry.description));
+            let paragraph = self
+                .text
+                .layout(body, &doc.styles.bibliography, self.width)?;
+            self.paragraph(paragraph, Some(format!("Source{}", entry.number)), 0.0)?;
         }
         Ok(())
     }
@@ -152,7 +160,7 @@ impl<'a> Layout<'a> {
                 heading.level,
             )?;
         }
-        if !doc.bibliography.is_empty() {
+        if doc.has_automatic_bibliography() {
             self.contents_row(BIBLIOGRAPHY_TITLE, "Bibliography".into(), 1)?;
         }
         Ok(())
@@ -222,6 +230,7 @@ impl<'a> Layout<'a> {
                 let paragraph = self.text.layout(content, style, self.width)?;
                 self.paragraph(paragraph, None, 0.0)?;
             }
+            BlockKind::Bibliography => self.bibliography_entries()?,
             BlockKind::List(list) => self.list(list)?,
             BlockKind::Equation { math, target } => {
                 let mut style = doc.styles.caption.clone();
@@ -495,7 +504,7 @@ impl<'a> Layout<'a> {
             )?;
             parents[level + 1..].fill(0);
         }
-        if !doc.bibliography.is_empty() {
+        if doc.has_automatic_bibliography() {
             surface.add_outline(
                 0,
                 BIBLIOGRAPHY_TITLE,
