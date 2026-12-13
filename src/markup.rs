@@ -118,40 +118,7 @@ impl Parser<'_> {
         }
         let kind = match command_name(text) {
             Some("section" | "subsection" | "subsubsection" | "paragraph" | "structsection") => {
-                let mut tail = text;
-                let name = control(&mut tail)?;
-                let structural = name == "structsection";
-                let level = match name {
-                    "subsection" => 2,
-                    "subsubsection" => 3,
-                    "paragraph" => 4,
-                    _ => 1,
-                };
-                let starred = tail.starts_with('*');
-                if starred {
-                    tail = &tail[1..];
-                }
-                let title = plain(group(&mut tail)?.trim())?;
-                if title.is_empty() {
-                    return Err("у заголовка отсутствует текст".into());
-                }
-                if tail.trim().is_empty() {
-                    // Привычная отдельная строка с меткой тоже относится к заголовку.
-                    if let Some(next) = self.lines.get(self.current)
-                        && command_name(next.text.trim()) == Some("label")
-                    {
-                        tail = next.text.trim();
-                        self.current += 1;
-                    }
-                }
-                let label = heading_label(tail)?;
-                SourceBlock::Heading {
-                    level,
-                    title,
-                    numbered: !starred && !structural,
-                    structural,
-                    label,
-                }
+                self.heading(text)?
             }
             Some("pagebreak" | "newpage") => {
                 let mut tail = text;
@@ -205,28 +172,72 @@ impl Parser<'_> {
             }
             Some("item") => return Err(r"\item вне списка".into()),
             Some("end") => return Err(r"\end вне окружения".into()),
-            _ => {
-                let mut paragraph = text.to_owned();
-                while let Some(next) = self.lines.get(self.current).map(|line| line.text.trim()) {
-                    if next.is_empty() || is_block(next) {
-                        break;
-                    }
-                    paragraph.push(' ');
-                    paragraph.push_str(next);
-                    self.current += 1;
-                }
-                // Один фрагмент исходника может содержать несколько абзацев,
-                // если автор завершил их командами \par в строке с текстом.
-                for text in parse_paragraphs(&paragraph)? {
-                    self.blocks.push(Located {
-                        line,
-                        kind: SourceBlock::Paragraph { text, style: None },
-                    });
-                }
-                return Ok(());
-            }
+            _ => return self.paragraphs(text, line),
         };
         self.blocks.push(Located { line, kind });
+        Ok(())
+    }
+
+    /// Разбирает заголовок и при необходимости считывает строку с его меткой.
+    ///
+    /// Метка на следующей строке относится к заголовку, если после заголовка
+    /// в его собственной строке остались только пробелы.
+    fn heading(&mut self, mut tail: &str) -> Result<SourceBlock> {
+        let name = control(&mut tail)?;
+        let structural = name == "structsection";
+        let level = match name {
+            "subsection" => 2,
+            "subsubsection" => 3,
+            "paragraph" => 4,
+            _ => 1,
+        };
+        let starred = tail.starts_with('*');
+        if starred {
+            tail = &tail[1..];
+        }
+        let title = plain(group(&mut tail)?.trim())?;
+        if title.is_empty() {
+            return Err("у заголовка отсутствует текст".into());
+        }
+        let label_tail = if tail.trim().is_empty()
+            && let Some(next_line) = self.lines.get(self.current)
+            && command_name(next_line.text.trim()) == Some("label")
+        {
+            self.current += 1;
+            next_line.text.trim()
+        } else {
+            tail
+        };
+        let label = heading_label(label_tail)?;
+        Ok(SourceBlock::Heading {
+            level,
+            title,
+            numbered: !starred && !structural,
+            structural,
+            label,
+        })
+    }
+
+    /// Собирает непрерывный фрагмент текста и сохраняет все его абзацы.
+    ///
+    /// Курсор остаётся перед пустой строкой или следующей блочной командой.
+    /// Абзацы из одного фрагмента получают его начальный номер строки.
+    fn paragraphs(&mut self, first_line: &str, line_number: usize) -> Result<()> {
+        let mut fragment = first_line.to_owned();
+        while let Some(next_line) = self.lines.get(self.current).map(|line| line.text.trim()) {
+            if next_line.is_empty() || is_block(next_line) {
+                break;
+            }
+            fragment.push(' ');
+            fragment.push_str(next_line);
+            self.current += 1;
+        }
+        for text in parse_paragraphs(&fragment)? {
+            self.blocks.push(Located {
+                line: line_number,
+                kind: SourceBlock::Paragraph { text, style: None },
+            });
+        }
         Ok(())
     }
 
