@@ -1,12 +1,16 @@
 //! Разбор текстовых файлов с сохранением строк для сообщений об ошибках.
 
+mod definitions;
 mod lists;
+
+pub use definitions::Definitions;
+use definitions::SourceLine;
 
 pub use lists::{BULLET, List, ListKind};
 
+use crate::Result;
 use crate::config::valid_key;
 use crate::math::{self, Math};
-use crate::{Result, read_text};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -58,25 +62,15 @@ pub enum SourceBlock {
     PageBreak,
 }
 
-pub fn parse_file(path: &Path) -> Result<Vec<Located>> {
-    let source = read_text(path)?;
-    if source
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-    {
-        return Err(format!("{}: исходник содержит управляющие символы", path.display()).into());
-    }
+pub fn parse_file(path: &Path, definitions: &mut Definitions) -> Result<Vec<Located>> {
+    let lines = definitions.expand_source(path)?;
     let mut parser = Parser {
-        lines: source
-            .trim_start_matches('\u{feff}')
-            .lines()
-            .map(without_comment)
-            .collect(),
+        lines: &lines,
         current: 0,
         blocks: Vec::new(),
     };
     while parser.current < parser.lines.len() {
-        let line = parser.current + 1;
+        let line = parser.lines[parser.current].number;
         parser
             .next()
             .map_err(|error| format!("{}:{line}: {error}", path.display()))?;
@@ -85,15 +79,15 @@ pub fn parse_file(path: &Path) -> Result<Vec<Located>> {
 }
 
 struct Parser<'a> {
-    lines: Vec<&'a str>,
+    lines: &'a [SourceLine],
     current: usize,
     blocks: Vec<Located>,
 }
 
 impl Parser<'_> {
     fn next(&mut self) -> Result<()> {
-        let line = self.current + 1;
-        let text = self.lines[self.current].trim();
+        let line = self.lines[self.current].number;
+        let text = self.lines[self.current].text.trim();
         self.current += 1;
         if text.is_empty() {
             return Ok(());
@@ -120,9 +114,9 @@ impl Parser<'_> {
                 if tail.trim().is_empty() {
                     // Привычная отдельная строка с меткой тоже относится к заголовку.
                     if let Some(next) = self.lines.get(self.current)
-                        && command_name(next.trim()) == Some("label")
+                        && command_name(next.text.trim()) == Some("label")
                     {
-                        tail = next.trim();
+                        tail = next.text.trim();
                         self.current += 1;
                     }
                 }
@@ -183,7 +177,7 @@ impl Parser<'_> {
             Some("end") => return Err(r"\end вне окружения".into()),
             _ => {
                 let mut paragraph = text.to_owned();
-                while let Some(next) = self.lines.get(self.current).map(|line| line.trim()) {
+                while let Some(next) = self.lines.get(self.current).map(|line| line.text.trim()) {
                     if next.is_empty() || is_block(next) {
                         break;
                     }
@@ -211,12 +205,12 @@ impl Parser<'_> {
         for line in &self.lines[self.current..] {
             self.current += 1;
             expression.push(' ');
-            if let Some((before, after)) = line.split_once(r"\end{equation}") {
+            if let Some((before, after)) = line.text.split_once(r"\end{equation}") {
                 expression.push_str(before);
                 require_empty(after)?;
                 return parse_equation(&expression);
             }
-            expression.push_str(line.trim());
+            expression.push_str(line.text.trim());
         }
         Err("не закрыто окружение equation".into())
     }
@@ -228,7 +222,7 @@ impl Parser<'_> {
         let mut rows: Vec<Vec<Cell>> = Vec::new();
         for line in &self.lines[self.current..] {
             self.current += 1;
-            let row = line.trim();
+            let row = line.text.trim();
             if row == r"\end{table}" {
                 if rows.is_empty() {
                     return Err("у таблицы нет строк".into());
@@ -250,7 +244,7 @@ impl Parser<'_> {
             if rows.first().is_some_and(|first| first.len() != cells.len()) {
                 return Err(format!(
                     "строка {}: в строках таблицы разное число ячеек",
-                    self.current
+                    line.number
                 )
                 .into());
             }
@@ -315,24 +309,45 @@ fn split_cells(input: &str) -> Vec<&str> {
 }
 
 fn is_block(text: &str) -> bool {
+    command_name(text).is_some_and(is_block_command)
+}
+
+fn is_block_command(name: &str) -> bool {
     matches!(
-        command_name(text),
-        Some(
-            "section"
-                | "subsection"
-                | "subsubsection"
-                | "paragraph"
-                | "structsection"
-                | "begin"
-                | "end"
-                | "item"
-                | "label"
-                | "pagebreak"
-                | "newpage"
-                | "figure"
-                | "style"
-        )
+        name,
+        "section"
+            | "subsection"
+            | "subsubsection"
+            | "paragraph"
+            | "structsection"
+            | "begin"
+            | "end"
+            | "item"
+            | "label"
+            | "pagebreak"
+            | "newpage"
+            | "figure"
+            | "style"
     )
+}
+
+fn is_builtin_command(name: &str) -> bool {
+    is_block_command(name)
+        || matches!(
+            name,
+            "textbf"
+                | "textit"
+                | "emph"
+                | "ref"
+                | "cite"
+                | "footnote"
+                | "par"
+                | "newline"
+                | "newcommand"
+                | "renewcommand"
+                | "def"
+        )
+        || math::is_builtin_command(name)
 }
 
 fn command_name(mut text: &str) -> Option<&str> {

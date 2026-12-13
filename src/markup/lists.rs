@@ -42,7 +42,7 @@ impl Parser<'_> {
 
         while let Some(line) = self.lines.get(self.current) {
             self.current += 1;
-            let mut line = line.trim();
+            let mut line = line.text.trim();
             match command_name(line) {
                 Some("item" | "end") => {
                     // Следующий пункт и закрывающая команда завершают текущий

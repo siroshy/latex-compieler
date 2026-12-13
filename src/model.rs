@@ -110,11 +110,18 @@ impl Document {
             BTreeMap::new()
         };
 
+        // Файлы определений читаются до текста и в порядке манифеста.
+        // Та же таблица сохраняется между главами в порядке их подключения.
+        let mut definitions = markup::Definitions::default();
+        for file in &project.definitions {
+            definitions.load(&root.join(file))?;
+        }
+
         // Первый проход назначает номера и разрешает ссылки вперёд между файлами.
         let mut assembly = Assembly::default();
         for entry in &project.files {
             let path = root.join(&entry.path);
-            let blocks = markup::parse_file(&path)?;
+            let blocks = markup::parse_file(&path, &mut definitions)?;
             let shift = level_shift(&blocks, entry.level)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             for block in blocks {
