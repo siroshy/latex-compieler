@@ -1,12 +1,21 @@
 //! Чтение манифеста и наследование стилей перед сборкой документа.
+//!
+//! Serde заполняет пропуски значениями по умолчанию и отклоняет неизвестные
+//! поля. После этого компилятор проверяет геометрию страницы и строит полные
+//! стили. PDF и DOCX получают одинаковые значения шрифтов, интервалов и полей.
 
 use crate::{Result, read_text};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Отступ для текста пункта списка в миллиметрах, общий для PDF и DOCX.
 pub const LIST_INDENT_MM: f64 = 10.0;
 
+/// Манифест проекта. Пути считаются относительно каталога манифеста.
+///
+/// Порядок `definitions` и `files` определяет, в какой момент каждое
+/// объявление пользовательской команды становится доступным.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -27,6 +36,7 @@ pub struct Project {
     pub bibliography: Option<PathBuf>,
 }
 
+/// Подключаемый исходник и необязательный уровень его первого обычного заголовка.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
@@ -34,6 +44,7 @@ pub struct Source {
     pub level: Option<u8>,
 }
 
+/// Формат листа, поля, колонтитулы и правила начала глав.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Page {
@@ -58,6 +69,7 @@ impl Default for Page {
     }
 }
 
+/// Поддерживаемые форматы листа в портретной ориентации.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Paper {
@@ -68,6 +80,7 @@ pub enum Paper {
 }
 
 impl Paper {
+    /// Возвращает ширину и высоту листа в миллиметрах.
     pub fn dimensions_mm(&self) -> (f64, f64) {
         match self {
             Self::A3 => (297.0, 420.0),
@@ -77,6 +90,7 @@ impl Paper {
     }
 }
 
+/// Поля листа в миллиметрах.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Margins {
@@ -97,6 +111,9 @@ impl Default for Margins {
     }
 }
 
+/// Настройки автоматического оглавления.
+///
+/// Глубина определяет максимальный включаемый уровень заголовка.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Contents {
@@ -115,6 +132,7 @@ impl Default for Contents {
     }
 }
 
+/// Горизонтальное выравнивание абзаца.
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Align {
@@ -124,6 +142,11 @@ pub enum Align {
     Justify,
 }
 
+/// Полный набор параметров текста после наследования.
+///
+/// Кегль и интервалы до и после абзаца заданы в типографских пунктах.
+/// Отступ первой строки задан в миллиметрах, а межстрочный интервал
+/// выражен множителем высоты строки.
 #[derive(Clone)]
 pub struct Style {
     pub font: String,
@@ -153,6 +176,7 @@ impl Default for Style {
     }
 }
 
+/// Переопределения стандартных стилей, прочитанные из манифеста.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Styles {
@@ -166,6 +190,7 @@ pub struct Styles {
     bibliography: StylePatch,
 }
 
+/// Частичный стиль. Отсутствующее свойство сохраняет значение базового стиля.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StylePatch {
@@ -181,11 +206,11 @@ struct StylePatch {
 }
 
 impl StylePatch {
+    /// Копирует в полный стиль только свойства, заданные в YAML.
     fn apply(&self, style: &mut Style) {
         if let Some(font) = &self.font {
             style.font.clone_from(font);
         }
-        // Явно заданные свойства перекрывают унаследованные значения.
         macro_rules! overwrite {
             ($($property:ident),+) => {
                 $(if let Some(value) = self.$property { style.$property = value; })+
@@ -204,6 +229,10 @@ impl StylePatch {
     }
 }
 
+/// Проверенные стили для всех ролей текста в документе.
+///
+/// Индекс в `headings` соответствует уровню минус один. Именованные стили
+/// доступны по ключу из команды `\style`.
 pub struct ResolvedStyles {
     pub body: Style,
     pub math_font: String,
@@ -217,12 +246,18 @@ pub struct ResolvedStyles {
 }
 
 impl ResolvedStyles {
+    /// Выбирает стиль заголовка. Вызывающий код передаёт уровень от 1 до 9.
     pub fn heading(&self, level: u8) -> &Style {
         &self.headings[usize::from(level - 1)]
     }
 }
 
 impl Project {
+    /// Читает манифест и проверяет обязательные поля, заголовки и размеры.
+    ///
+    /// Заголовок документа, название оглавления и колонтитулы задаются
+    /// однострочным текстом без управляющих символов. Поля листа должны
+    /// оставлять текстовую область не меньше 25 на 25 мм.
     pub fn load(path: &Path) -> Result<Self> {
         let project: Self = read_yaml(path)?;
         if project.title.trim().is_empty() || project.files.is_empty() {
@@ -256,6 +291,12 @@ impl Project {
         Ok(project)
     }
 
+    /// Разрешает наследование и проверяет все стили относительно области текста.
+    ///
+    /// Основной стиль наследует встроенные значения. Заголовки, подписи и
+    /// сноски получают собственные базовые параметры поверх основного стиля.
+    /// Частичные настройки из YAML применяются последними. Именованные стили
+    /// загружаются из путей относительно `root` и наследуют основной стиль.
     pub fn resolve_styles(&self, root: &Path) -> Result<ResolvedStyles> {
         let mut body = Style::default();
         self.styles.body.apply(&mut body);
@@ -288,6 +329,8 @@ impl Project {
             return Err("номера стилей заголовков должны быть от 1 до 9".into());
         }
 
+        // У структурного заголовка свои настройки поверх базового заголовка.
+        // Переопределения конкретных уровней уже применены к отдельным копиям.
         heading.align = Align::Center;
         heading.first_line_mm = 0.0;
         heading.before_pt = 0.0;
@@ -328,6 +371,8 @@ impl Project {
                 named.insert(name, style);
             }
         }
+        // Сопоставляем отступы с шириной в миллиметрах, а интервалы до и
+        // после абзаца с высотой в пунктах, согласно единицам полей Style.
         let (width, height) = self.page.format.dimensions_mm();
         let text_width = width - self.page.margins_mm.left - self.page.margins_mm.right;
         let text_height_pt = pt(height - self.page.margins_mm.top - self.page.margins_mm.bottom);
@@ -370,15 +415,18 @@ impl Project {
     }
 }
 
+/// Переводит миллиметры в типографские пункты, по 72 пункта на дюйм.
 pub fn pt(mm: f64) -> f64 {
     mm * 72.0 / 25.4
 }
 
+/// Десериализует YAML и добавляет путь к ошибке чтения или разбора.
 pub fn read_yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let source = read_text(path)?;
     serde_yaml_ng::from_str(&source).map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
+/// Проверяет общий синтаксис меток, ключей источников и имён стилей.
 pub fn valid_key(value: &str) -> bool {
     !value.is_empty()
         && value

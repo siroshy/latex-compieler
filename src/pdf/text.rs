@@ -1,4 +1,9 @@
 //! Формирование строк Pango и размещение формул внутри текста.
+//!
+//! Текст, атрибуты и встроенные объекты сначала привязываются к байтовым
+//! позициям в абзаце. После переноса строк Pango эти позиции преобразуются
+//! в координаты внутри строк. Вёрстка страниц получает измеренные строки
+//! вместе с формулами, областями ссылок и абзацами сносок.
 
 use crate::Result;
 use crate::config::{Align, Style, pt};
@@ -9,16 +14,22 @@ use cairo::Context;
 use pangocairo::{functions, pango};
 use std::ops::Range;
 
+/// Разделитель строки Unicode, сохраняющий абзац для Pango.
 const LINE_SEPARATOR: &str = "\u{2028}";
 
+/// Переводит типографские пункты в целочисленные единицы Pango.
 pub fn units(points: f64) -> i32 {
     (points * f64::from(pango::SCALE)).round() as i32
 }
 
+/// Переводит единицы Pango обратно в типографские пункты.
 fn points(units: i32) -> f64 {
     f64::from(units) / f64::from(pango::SCALE)
 }
 
+/// Подготовленный текст абзаца с диапазонами и позициями встроенных объектов.
+///
+/// Все диапазоны измеряются в байтах UTF-8 по правилам Pango.
 #[derive(Default)]
 pub struct Text<'a> {
     text: String,
@@ -29,26 +40,31 @@ pub struct Text<'a> {
 }
 
 impl Text<'_> {
+    /// Создаёт абзац из обычного текста без дополнительных атрибутов.
     pub fn plain(text: &str) -> Self {
         let mut result = Self::default();
         result.push(text);
         result
     }
 
+    /// Дописывает видимый текст к абзацу.
     pub fn push(&mut self, text: &str) {
         self.text.push_str(text);
     }
 
+    /// Дописывает видимый текст и связывает его байтовый диапазон с целью PDF.
     pub fn link(&mut self, text: &str, destination: String) {
         let start = self.index();
         self.push(text);
         self.links.push((start..self.index(), destination));
     }
 
+    /// Возвращает байтовую позицию конца накопленного текста.
     fn index(&self) -> i32 {
         self.text.len() as i32
     }
 
+    /// Применяет атрибут от указанной позиции до текущего конца текста.
     fn attribute(&self, mut attribute: pango::Attribute, start: i32) {
         attribute.set_start_index(start as u32);
         attribute.set_end_index(self.index() as u32);
@@ -56,12 +72,19 @@ impl Text<'_> {
     }
 }
 
+/// Измеряет и формирует текстовые строки и формулы для контекста Cairo.
 pub struct Typesetter<'a> {
     pub context: &'a Context,
     pub document: &'a Document,
 }
 
 impl Typesetter<'_> {
+    /// Переносит текст на заданной ширине и строит модель измеренного абзаца.
+    ///
+    /// После получения диапазона строки формулы переводятся в горизонтальные
+    /// координаты, диапазоны ссылок обрезаются по границам строки, а сноски
+    /// привязываются к строке с их номером. Строки перед явным переносом
+    /// при выключке по ширине берутся из параллельной раскладки без выключки.
     pub fn layout(&self, input: Text<'_>, style: &Style, width: f64) -> Result<Paragraph> {
         let layout = self.basic(&input.text, style, style.size_pt);
         layout.set_attributes(Some(&input.attributes));
@@ -155,6 +178,11 @@ impl Typesetter<'_> {
         })
     }
 
+    /// Преобразует дерево встроенных узлов в текст и атрибуты Pango.
+    ///
+    /// Формулы резервируют прямоугольник подстановочным символом. Ссылки
+    /// и цитаты записываются с видимым значением, а у номера сноски
+    /// сохраняется ссылка на её текст для последующей вёрстки.
     pub fn inline<'a>(&self, text: &mut Text<'a>, nodes: &'a [Inline], style: &Style, width: f64) {
         for node in nodes {
             let start = text.index();
@@ -238,6 +266,7 @@ impl Typesetter<'_> {
         }
     }
 
+    /// Измеряет текст сноски с выведенным перед ним номером.
     fn note(&self, number: usize, note: &[Inline], width: f64) -> Result<Paragraph> {
         let style = &self.document.styles.footnote;
         let mut text = Text::plain(&format!("{number} "));
@@ -245,6 +274,7 @@ impl Typesetter<'_> {
         self.layout(text, style, width)
     }
 
+    /// Создаёт раскладку Pango с текстом и выбранной гарнитурой.
     fn basic(&self, text: &str, style: &Style, size: f64) -> pango::Layout {
         let layout = functions::create_layout(self.context);
         let mut font = pango::FontDescription::new();
@@ -261,6 +291,7 @@ impl Typesetter<'_> {
         layout
     }
 
+    /// Строит геометрию формулы с математической гарнитурой проекта.
     pub fn formula(&self, math: &Math, style: &Style) -> Formula {
         let style = Style {
             font: self.document.styles.math_font.clone(),
@@ -270,6 +301,7 @@ impl Typesetter<'_> {
         Formula { root, scale: 1.0 }
     }
 
+    /// Измеряет математический текст относительно его базовой линии.
     fn glyph(&self, text: &str, style: &Style, size: f64) -> MathBox {
         let layout = self.basic(text, style, size);
         let (_, logical) = layout.extents();
@@ -282,6 +314,11 @@ impl Typesetter<'_> {
         }
     }
 
+    /// Рекурсивно собирает прямоугольники формулы относительно базовой линии.
+    ///
+    /// Элементы ряда располагаются последовательно. Числитель и знаменатель
+    /// центрируются вокруг линии дроби, а индексы ставятся справа от основания
+    /// уменьшенным кеглем. Для корня отдельно рисуется верхняя черта.
     fn math_box(&self, node: &Math, style: &Style, size: f64) -> MathBox {
         match node {
             Math::Text(text) => {
@@ -353,6 +390,7 @@ impl Typesetter<'_> {
     }
 }
 
+/// Измеренная формула с единым коэффициентом масштабирования.
 #[derive(Clone)]
 pub struct Formula {
     root: MathBox,
@@ -360,22 +398,27 @@ pub struct Formula {
 }
 
 impl Formula {
+    /// Уменьшает формулу до заданной ширины, когда это нужно.
     pub fn fit(&mut self, width: f64) {
         self.scale = (width / self.root.width).min(1.0);
     }
 
+    /// Возвращает ширину после масштабирования.
     pub fn width(&self) -> f64 {
         self.root.width * self.scale
     }
 
+    /// Возвращает суммарную высоту выше и ниже базовой линии.
     pub fn height(&self) -> f64 {
         (self.root.ascent + self.root.descent) * self.scale
     }
 
+    /// Возвращает высоту над базовой линией после масштабирования.
     pub fn ascent(&self) -> f64 {
         self.root.ascent * self.scale
     }
 
+    /// Рисует формулу с заданными начальной координатой и базовой линией.
     pub fn draw(&self, context: &Context, x: f64, baseline: f64) -> Result<()> {
         context.save()?;
         context.translate(x, baseline);
@@ -386,6 +429,7 @@ impl Formula {
     }
 }
 
+/// Прямоугольник математического узла с размерами относительно базовой линии.
 #[derive(Clone, Default)]
 struct MathBox {
     width: f64,
@@ -395,6 +439,9 @@ struct MathBox {
 }
 
 impl MathBox {
+    /// Размещает дочерний узел и обновляет границы родительского.
+    ///
+    /// Положительное смещение по вертикали опускает базовую линию потомка.
     fn add(&mut self, child: Self, x: f64, y: f64) {
         self.width = self.width.max(x + child.width);
         self.ascent = self.ascent.max(child.ascent - y);
@@ -402,6 +449,7 @@ impl MathBox {
         self.content.push(MathItem::Child(child, x, y));
     }
 
+    /// Рисует глифы, линии и дочерние узлы относительно общей точки.
     fn draw(&self, context: &Context, x: f64, baseline: f64) -> Result<()> {
         for item in &self.content {
             match item {
@@ -420,6 +468,7 @@ impl MathBox {
     }
 }
 
+/// Глиф, горизонтальная черта или вложенный прямоугольник формулы.
 #[derive(Clone)]
 enum MathItem {
     Glyph(pango::Layout, f64),
@@ -427,6 +476,7 @@ enum MathItem {
     Child(MathBox, f64, f64),
 }
 
+/// Измеренный абзац с межабзацными интервалами.
 #[derive(Clone)]
 pub struct Paragraph {
     pub lines: Vec<Line>,
@@ -435,11 +485,16 @@ pub struct Paragraph {
 }
 
 impl Paragraph {
+    /// Возвращает высоту строк вместе с интервалами до и после абзаца.
     pub fn height(&self) -> f64 {
         self.before + self.lines.iter().map(|line| line.height).sum::<f64>() + self.after
     }
 }
 
+/// Измеренная строка с расположением формул, ссылками и сносками.
+///
+/// Исходная раскладка хранится вместе со строкой, поскольку строка Pango
+/// ссылается на данные этой раскладки.
 #[derive(Clone)]
 pub struct Line {
     pub height: f64,
@@ -454,14 +509,20 @@ pub struct Line {
 }
 
 impl Line {
+    /// Возвращает левую границу текста относительно области строки.
     pub fn left_edge(&self) -> f64 {
         self.offset
     }
 
+    /// Возвращает правую границу текста относительно области строки.
     pub fn right_edge(&self) -> f64 {
         self.offset + self.width
     }
 
+    /// Рисует текст и формулы на общей базовой линии и добавляет области ссылок.
+    ///
+    /// Ссылка, разбитая на визуальные диапазоны Pango, получает отдельный
+    /// прямоугольник на каждый диапазон.
     pub fn draw(&self, cr: &Context, left: f64, top: f64) -> Result<()> {
         let x = left + self.offset;
         let baseline = top + self.baseline;
@@ -486,6 +547,7 @@ impl Line {
     }
 }
 
+/// Добавляет прямоугольную область ссылки на именованную цель PDF.
 pub fn link(cr: &Context, destination: &str, x: f64, y: f64, width: f64, height: f64) {
     if width > 0.0 {
         cr.tag_begin(

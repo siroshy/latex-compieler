@@ -1,4 +1,8 @@
 //! Общая таблица пользовательских команд и раскрытие исходников перед разбором.
+//!
+//! Объявления изменяют таблицу по мере чтения, поэтому раскрытие использует
+//! определения, доступные в точке вызова. Блочный парсер получает обычную
+//! разметку и номер исходной строки, с которой началось раскрытие.
 
 mod syntax;
 
@@ -8,30 +12,42 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::Path;
 use syntax::{Declaration, Definition, arguments, declaration};
 
+/// Максимальное число вложенных вызовов макросов.
 const MAX_EXPANSION_DEPTH: usize = 64;
+/// Максимальное число вызовов макросов на одну раскрываемую строку.
 const MAX_CALLS_PER_LINE: usize = 10_000;
+/// Лимит размера одной подстановки и суммарного текста раскрытия, в байтах UTF-8.
 pub(super) const MAX_REPLACEMENT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Таблица макросов, общая для файлов определений и всех глав проекта.
 #[derive(Default)]
 pub struct Definitions {
     commands: BTreeMap<String, Definition>,
 }
 
+/// Раскрытая строка и её исходная позиция для диагностики.
 pub(super) struct SourceLine {
     pub number: usize,
     pub text: String,
 }
 
 impl Definitions {
+    /// Загружает файл, в котором допустимы только объявления и комментарии.
     pub fn load(&mut self, path: &Path) -> Result<()> {
         self.prepare(path, true)?;
         Ok(())
     }
 
+    /// Раскрывает исходник, сохраняя встреченные объявления в общей таблице.
     pub(super) fn expand_source(&mut self, path: &Path) -> Result<Vec<SourceLine>> {
         self.prepare(path, false)
     }
 
+    /// Проверяет UTF-8-текст, удаляет BOM и комментарии, затем читает строки.
+    ///
+    /// Объявление или аргумент вызова могут занять несколько физических строк.
+    /// Номера вычисляются по поглощённым переносам в исходнике, поэтому длина
+    /// подстановки и пропуск строки с объявлением не сдвигают диагностику.
     fn prepare(&mut self, path: &Path, definitions_only: bool) -> Result<Vec<SourceLine>> {
         let source = read_text(path)?;
         if source
@@ -59,8 +75,6 @@ impl Definitions {
             {
                 lines.push(SourceLine { number, text });
             }
-            // Определение и аргументы могут занимать несколько строк исходника.
-            // Номер следующей строки не зависит от длины текста после подстановки.
             number += start[..start.len() - input.len()]
                 .bytes()
                 .filter(|&ch| ch == b'\n')
@@ -69,6 +83,10 @@ impl Definitions {
         Ok(lines)
     }
 
+    /// Считывает начальные объявления и решает, получит ли парсер строку.
+    ///
+    /// Отдельное объявление потребляется без пустого абзаца. Обычная пустая
+    /// строка в тексте сохраняется, поскольку она разделяет абзацы.
     fn source_line(&mut self, input: &mut &str, definitions_only: bool) -> Result<Option<String>> {
         let mut declared_here = false;
         while let Some(kind) =
@@ -104,6 +122,11 @@ impl Definitions {
         Ok(text)
     }
 
+    /// Проверяет допустимость объявления и записывает его в таблицу.
+    ///
+    /// Новая команда требует свободного имени, переопределение требует уже
+    /// существующей команды, а низкоуровневое объявление допускает оба случая.
+    /// Встроенные имена защищены независимо от вида объявления.
     fn register(&mut self, kind: Declaration, name: &str, definition: Definition) -> Result<()> {
         if super::is_builtin_command(name) {
             return Err(format!("имя \\{name} занято встроенной командой").into());
@@ -125,6 +148,12 @@ impl Definitions {
         Ok(())
     }
 
+    /// Раскрывает команды до конца текущей строки или фрагмента подстановки.
+    ///
+    /// Объявления из исходного текста исполняются на глубине ноль. При вызове
+    /// макроса его аргументы подставляются в тело, затем результат раскрывается
+    /// рекурсивно с тем же лимитом вызовов и байтов. Встроенные и неизвестные
+    /// команды передаются следующему этапу, который проверяет их в контексте.
     fn expand(
         &mut self,
         input: &mut &str,
@@ -180,6 +209,7 @@ impl Definitions {
     }
 }
 
+/// Счётчики работы раскрытия, общие для всех вложенных вызовов одной строки.
 #[derive(Default)]
 struct Budget {
     calls: usize,
@@ -187,6 +217,7 @@ struct Budget {
 }
 
 impl Budget {
+    /// Проверяет лимит подставленных байтов перед добавлением фрагмента.
     fn append(&mut self, output: &mut Expanded, text: &str, depth: usize) -> Result<()> {
         if depth > 0 {
             self.replacement_bytes += text.len();
@@ -199,6 +230,7 @@ impl Budget {
     }
 }
 
+/// Буфер, сохраняющий границы управляющих слов между фрагментами.
 #[derive(Default)]
 pub(super) struct Expanded {
     pub(super) text: String,
@@ -206,6 +238,7 @@ pub(super) struct Expanded {
 }
 
 impl Expanded {
+    /// Присоединяет фрагмент, отделяя управляющее слово от следующей буквы.
     pub(super) fn push(&mut self, fragment: &str) {
         if fragment.is_empty() {
             return;
@@ -220,6 +253,10 @@ impl Expanded {
     }
 }
 
+/// Проверяет, заканчивается ли фрагмент латинским управляющим словом.
+///
+/// Число обратных черт перед начальной чертой слова определяет,
+/// экранирована ли она.
 fn ends_control_word(fragment: &str) -> bool {
     fragment.rsplit_once('\\').is_some_and(|(prefix, word)| {
         !word.is_empty()

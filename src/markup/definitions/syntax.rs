@@ -1,9 +1,14 @@
 //! Синтаксис объявлений, необязательных аргументов и параметров подстановки.
+//!
+//! Объявление один раз разбирается в шаблон аргументов и части тела.
+//! Во время вызова курсор считывает значения по шаблону, а подстановка
+//! соединяет готовые части в порядке исходного тела.
 
 use super::{Expanded, MAX_REPLACEMENT_BYTES, ends_control_word};
 use crate::Result;
 use crate::markup::{control, group};
 
+/// Синтаксические формы объявления с разными правилами регистрации.
 #[derive(Clone, Copy)]
 pub(super) enum Declaration {
     New,
@@ -12,6 +17,7 @@ pub(super) enum Declaration {
 }
 
 impl Declaration {
+    /// Распознаёт имя команды объявления без начальной обратной черты.
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
             "newcommand" => Some(Self::New),
@@ -22,6 +28,7 @@ impl Declaration {
     }
 }
 
+/// Сохранённое объявление с числом аргументов и предварительно разобранным телом.
 pub(super) struct Definition {
     arity: usize,
     default_first: Option<String>,
@@ -29,16 +36,25 @@ pub(super) struct Definition {
     parts: Vec<Part>,
 }
 
+/// Обязательный текст до первого аргумента и разделитель после каждого аргумента.
+///
+/// Пустой разделитель означает чтение одного токена или группы.
 struct DefPattern {
     prefix: String,
     delimiters: Vec<String>,
 }
 
+/// Литерал тела или ссылка на аргумент по индексу с нуля.
 enum Part {
     Literal(String),
     Parameter(usize),
 }
 
+/// Считывает имя, параметры и тело объявления из хвоста после команды.
+///
+/// Для команд высокого уровня поддерживаются число параметров и значение
+/// первого параметра по умолчанию. Низкоуровневая форма хранит обязательные
+/// разделители. Проверка ссылок на параметры выполняется при чтении тела.
 pub(super) fn declaration<'a>(
     kind: Declaration,
     input: &mut &'a str,
@@ -93,6 +109,7 @@ pub(super) fn declaration<'a>(
     ))
 }
 
+/// Считывает имя макроса и требует, чтобы оно состояло из латинских букв.
 fn macro_name<'a>(input: &mut &'a str) -> Result<&'a str> {
     *input = input.trim_start();
     let name = control(input).map_err(|_| "ожидалось имя пользовательской команды")?;
@@ -102,6 +119,10 @@ fn macro_name<'a>(input: &mut &'a str) -> Result<&'a str> {
     Ok(name)
 }
 
+/// Разбирает шаблон вызова между именем макроса и открывающей скобкой тела.
+///
+/// Маркеры параметров следуют по порядку, начиная с первого. Текст между
+/// ними записывается как префикс или разделитель предшествующего параметра.
 fn def_pattern(input: &mut &str) -> Result<DefPattern> {
     let mut prefix = None;
     let mut delimiters = Vec::new();
@@ -140,6 +161,10 @@ fn def_pattern(input: &mut &str) -> Result<DefPattern> {
     Err(r"отсутствует тело определения \def".into())
 }
 
+/// Считывает необязательный аргумент в квадратных скобках.
+///
+/// Команды и фигурные группы читаются целиком, поэтому внутренняя закрывающая
+/// скобка в них не завершает аргумент. При отсутствии аргумента курсор прежний.
 fn option<'a>(input: &mut &'a str) -> Result<Option<&'a str>> {
     let Some(value) = input.trim_start().strip_prefix('[') else {
         return Ok(None);
@@ -163,6 +188,10 @@ fn option<'a>(input: &mut &'a str) -> Result<Option<&'a str>> {
     Err("не закрыт аргумент в квадратных скобках".into())
 }
 
+/// Разделяет тело объявления на литералы и ссылки на параметры.
+///
+/// Удвоенный знак решётки становится литералом. Одинарный знак обозначает
+/// параметр, существование которого проверяется по числу аргументов.
 fn parse_body(mut body: &str, arity: usize) -> Result<Vec<Part>> {
     let mut parts = Vec::new();
     let mut literal = String::new();
@@ -202,6 +231,7 @@ fn parse_body(mut body: &str, arity: usize) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
+/// Переводит цифру после знака параметра в индекс с нуля.
 fn parameter(input: &str) -> Result<(usize, &str)> {
     match input.as_bytes().first() {
         Some(digit @ b'1'..=b'9') => Ok((usize::from(digit - b'1'), &input[1..])),
@@ -209,6 +239,11 @@ fn parameter(input: &str) -> Result<(usize, &str)> {
     }
 }
 
+/// Считывает аргументы вызова и возвращает их по порядку параметров.
+///
+/// Сначала проверяется префикс шаблона, затем подставляется необязательное
+/// значение и читаются обязательные параметры. Ошибка чтения обязательного
+/// параметра содержит его номер, начиная с единицы.
 pub(super) fn arguments(definition: &Definition, input: &mut &str) -> Result<Vec<String>> {
     *input = input.trim_start_matches([' ', '\t']);
     if let Some(pattern) = &definition.def_pattern
@@ -242,6 +277,7 @@ pub(super) fn arguments(definition: &Definition, input: &mut &str) -> Result<Vec
     Ok(values)
 }
 
+/// Считывает аргумент до разделителя либо одну группу, команду или символ.
 fn take_argument<'a>(input: &mut &'a str, delimiter: &str) -> Result<&'a str> {
     if !delimiter.is_empty() {
         return take_delimited(input, delimiter);
@@ -263,6 +299,10 @@ fn take_argument<'a>(input: &mut &'a str, delimiter: &str) -> Result<&'a str> {
     }
 }
 
+/// Ищет заданный разделитель верхнего уровня по границам токенов.
+///
+/// Если весь захваченный аргумент представляет собой одну группу, её внешние
+/// скобки убираются. Курсор продвигается за найденный разделитель.
 fn take_delimited<'a>(input: &mut &'a str, delimiter: &str) -> Result<&'a str> {
     let start = *input;
     let mut tail = start;
@@ -293,11 +333,16 @@ fn take_delimited<'a>(input: &mut &'a str, delimiter: &str) -> Result<&'a str> {
     Err(format!("ожидался разделитель {delimiter:?}").into())
 }
 
+/// Проверяет, что совпадение не разрезает латинское управляющее слово.
 fn control_boundary(pattern: &str, rest: &str) -> bool {
     !rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) || !ends_control_word(pattern)
 }
 
 impl Definition {
+    /// Подставляет считанные значения в тело и проверяет размер результата.
+    ///
+    /// Вызывающий код передаёт ровно столько значений, сколько объявлено
+    /// параметров. Вложенные команды в полученном тексте раскрываются отдельно.
     pub(super) fn render(&self, values: &[String]) -> Result<String> {
         let mut replacement = Expanded::default();
         for part in &self.parts {
@@ -314,6 +359,7 @@ impl Definition {
     }
 }
 
+/// Заменяет переносы внутри объявления или аргумента одиночными пробелами.
 fn fold_lines(value: &str) -> String {
     // Переносы в объявлении и аргументах разделяют слова. Для разрыва
     // строки или абзаца в самой подстановке служат \newline и \par.

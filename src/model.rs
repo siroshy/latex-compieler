@@ -1,4 +1,9 @@
 //! Общая модель документа с разрешёнными стилями, метками и нумерацией.
+//!
+//! Первый проход связывает исходные блоки со стилями, файлами изображений
+//! и целями перекрёстных ссылок. Второй проверяет текстовые ссылки на уже
+//! собранные цели и назначает номера цитат и сносок. Экспортёры получают
+//! модель после обоих проходов.
 
 mod bibliography;
 
@@ -10,8 +15,13 @@ use image::{DynamicImage, ImageFormat, ImageReader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Заголовок библиографии, которую экспортёр добавляет автоматически.
 pub const BIBLIOGRAPHY_TITLE: &str = "СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ";
 
+/// Собранный документ, общий для обоих экспортёров.
+///
+/// Ключи ссылок ведут к целям, ключи цитат ведут к номерам библиографии.
+/// Записи библиографии расположены в порядке присвоенных номеров.
 pub struct Document {
     pub project: Project,
     pub styles: ResolvedStyles,
@@ -22,12 +32,14 @@ pub struct Document {
     bibliography_in_source: bool,
 }
 
+/// Блок готового документа. Путь и строка используются для ошибок экспорта.
 pub struct Block {
     pub origin: PathBuf,
     pub line: usize,
     pub kind: BlockKind,
 }
 
+/// Элемент документа после загрузки ресурсов и назначения целей ссылок.
 pub enum BlockKind {
     Paragraph {
         text: Vec<Inline>,
@@ -53,6 +65,9 @@ pub enum BlockKind {
     PageBreak,
 }
 
+/// Заголовок с итоговым уровнем и общей для обоих форматов целью ссылки.
+///
+/// Признак структурного раздела определяет оформление и начало новой страницы.
 pub struct Heading {
     pub level: u8,
     pub title: String,
@@ -60,6 +75,7 @@ pub struct Heading {
     pub target: Target,
 }
 
+/// Вид цели, по которому экспортёр выбирает представление номера или поля.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     NumberedHeading,
@@ -69,6 +85,10 @@ pub enum TargetKind {
     Table,
 }
 
+/// Цель ссылки с уникальным идентификатором и отображаемым значением.
+///
+/// Значение содержит номер объекта или текст ненумерованного заголовка.
+/// Идентификатор назначается и объектам без метки, например для оглавления.
 #[derive(Clone)]
 pub struct Target {
     pub id: usize,
@@ -77,17 +97,25 @@ pub struct Target {
 }
 
 impl Target {
+    /// Строит имя якоря, пригодное для закладок Word и целей PDF.
     pub fn bookmark(&self) -> String {
         format!("Target{}", self.id)
     }
 }
 
+/// Библиографическое описание с номером, назначенным при сборке.
 pub struct BibliographyEntry {
     pub number: usize,
     pub description: String,
 }
 
 impl Document {
+    /// Читает проект, раскрывает команды и строит проверенную модель документа.
+    ///
+    /// После загрузки определений главы читаются в порядке манифеста.
+    /// Ссылки проверяются после сбора всех меток, поэтому цель может находиться
+    /// в следующем файле. Даже если список литературы расположен в середине
+    /// документа, источники сначала нумеруются по первому появлению цитаты.
     pub fn load(path: &Path) -> Result<Self> {
         let project = Project::load(path)?;
         let root = path.parent().unwrap_or_else(|| Path::new("."));
@@ -111,7 +139,7 @@ impl Document {
             definitions.load(&root.join(file))?;
         }
 
-        // Первый проход назначает номера и разрешает ссылки вперёд между файлами.
+        // Сначала регистрируем все цели, в том числе из последующих файлов.
         let mut assembly = Assembly::default();
         for entry in &project.files {
             let path = root.join(&entry.path);
@@ -167,10 +195,12 @@ impl Document {
         })
     }
 
+    /// Проверяет, нужно ли экспортёру добавить список литературы в конец.
     pub fn has_automatic_bibliography(&self) -> bool {
         !self.bibliography_in_source && !self.bibliography.is_empty()
     }
 
+    /// Возвращает заголовки в порядке документа для оглавления и закладок.
     pub fn headings(&self) -> impl Iterator<Item = &Heading> {
         self.blocks.iter().filter_map(|block| match &block.kind {
             BlockKind::Heading(heading) => Some(heading),
@@ -179,6 +209,9 @@ impl Document {
     }
 }
 
+/// Вычисляет общий сдвиг уровней относительно первого обычного заголовка файла.
+///
+/// Структурные заголовки не участвуют в расчёте. Для пустого файла сдвиг нулевой.
 fn level_shift(blocks: &[markup::Located], level: Option<u8>) -> Result<i16> {
     let Some(level) = level else { return Ok(0) };
     if !(1..=9).contains(&level) {
@@ -200,6 +233,7 @@ fn level_shift(blocks: &[markup::Located], level: Option<u8>) -> Result<i16> {
     Ok(i16::from(level) - i16::from(first))
 }
 
+/// Состояние первого прохода со счётчиками и общим пространством меток.
 #[derive(Default)]
 struct Assembly {
     blocks: Vec<Block>,
@@ -212,6 +246,12 @@ struct Assembly {
 }
 
 impl Assembly {
+    /// Превращает блок исходника в блок документа и регистрирует его цель.
+    ///
+    /// У обычного заголовка учитывается сдвиг файла. Для нумерованного
+    /// подраздела должны существовать номера всех родительских уровней.
+    /// При увеличении счётчика уровня более глубокие обнуляются. Формулы,
+    /// рисунки и таблицы нумеруются отдельными сквозными счётчиками.
     fn add(
         &mut self,
         kind: SourceBlock,
@@ -313,6 +353,9 @@ impl Assembly {
         })
     }
 
+    /// Выделяет идентификатор и при наличии метки регистрирует цель.
+    ///
+    /// Повторное определение метки завершается ошибкой сборки.
     fn target(&mut self, kind: TargetKind, value: String, label: Option<String>) -> Result<Target> {
         self.next_id += 1;
         let target = Target {
@@ -330,6 +373,7 @@ impl Assembly {
     }
 }
 
+/// Определяет формат PNG или JPEG по содержимому и декодирует изображение.
 fn load_figure(path: &Path) -> Result<DynamicImage> {
     let load = || -> Result<DynamicImage> {
         let reader = ImageReader::open(path)?.with_guessed_format()?;
@@ -341,6 +385,7 @@ fn load_figure(path: &Path) -> Result<DynamicImage> {
     load().map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
+/// Состояние второго прохода с нумерацией цитат и сносок.
 struct Validation<'a> {
     references: &'a BTreeMap<String, Target>,
     sources: Option<&'a BTreeMap<&'a str, &'a str>>,
@@ -351,6 +396,10 @@ struct Validation<'a> {
 }
 
 impl Validation<'_> {
+    /// Проверяет текстовые узлы блока и уникальность явной библиографии.
+    ///
+    /// Для таблицы подпись обрабатывается перед ячейками, как при чтении
+    /// исходника. В списке абзацы обходятся последовательно по пунктам.
     fn block(&mut self, block: &mut BlockKind) -> Result<()> {
         match block {
             BlockKind::Paragraph { text, .. } => self.inlines(text)?,
@@ -382,6 +431,11 @@ impl Validation<'_> {
         Ok(())
     }
 
+    /// Рекурсивно проверяет ссылки и назначает номера в порядке чтения.
+    ///
+    /// Повторные ключи внутри одной команды цитирования удаляются с
+    /// сохранением порядка первого появления. Ссылки внутри выделения и
+    /// текста сноски учитываются наравне со ссылками основного текста.
     fn inlines(&mut self, items: &mut [Inline]) -> Result<()> {
         for item in items {
             match item {
@@ -409,6 +463,9 @@ impl Validation<'_> {
         Ok(())
     }
 
+    /// Присваивает следующий номер известному источнику при первом вызове.
+    ///
+    /// Повторный вызов для того же ключа сохраняет существующую запись.
     fn cite(&mut self, key: &str) -> Result<()> {
         if self.citations.contains_key(key) {
             return Ok(());

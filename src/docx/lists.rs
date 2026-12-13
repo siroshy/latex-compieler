@@ -6,16 +6,19 @@ use crate::markup::{BULLET, List, ListKind};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+/// Одноуровневая нумерация с десятичным номером или фиксированным маркером.
 pub(super) enum ListNumbering {
     Decimal,
     Bullet(String),
 }
 
+/// Выбирает идентификатор списка после зарезервированного номера заголовков.
 pub(super) fn numbering_id(index: usize) -> usize {
     HEADING_NUMBERING_ID + 1 + index
 }
 
 impl ListNumbering {
+    /// Выводит одноуровневую схему с висячим отступом и позицией табуляции.
     pub(super) fn write_definition(&self, out: &mut String, id: usize) {
         let (format, label) = match self {
             Self::Decimal => ("decimal", "%1.".to_owned()),
@@ -31,6 +34,12 @@ impl ListNumbering {
 }
 
 impl Word<'_> {
+    /// Записывает список с нумерацией Word и абзацами продолжения.
+    ///
+    /// Для каждого окружения нумерованного списка создаётся отдельный
+    /// экземпляр, поэтому счёт начинается с единицы. Пункты с явными
+    /// метками имеют собственную схему маркера и не расходуют номера.
+    /// У абзацев продолжения сохраняется отступ текста пункта.
     pub(super) fn list(&mut self, out: &mut String, list: &List, mut new_page: bool) {
         let indent = twips(pt(LIST_INDENT_MM));
         let mut decimal_id = None;
@@ -69,6 +78,7 @@ impl Word<'_> {
         }
     }
 
+    /// Регистрирует схему списка и возвращает идентификатор для абзацев.
     fn add_list_numbering(&mut self, definition: ListNumbering) -> usize {
         let id = numbering_id(self.list_numbering.len());
         self.list_numbering.push(definition);

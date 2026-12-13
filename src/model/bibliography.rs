@@ -7,6 +7,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use std::fmt;
 use std::path::Path;
 
+/// Схема YAML со словарём, прочитанным как упорядоченная последовательность.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BibliographyFile {
@@ -14,6 +15,7 @@ struct BibliographyFile {
     sources: Vec<(String, String)>,
 }
 
+/// Читает ключи и описания, проверяя синтаксис ключей и пригодность текста.
 pub(super) fn load(path: &Path) -> Result<Vec<(String, String)>> {
     let file: BibliographyFile = read_yaml(path)?;
     for (key, description) in &file.sources {
@@ -31,6 +33,7 @@ pub(super) fn load(path: &Path) -> Result<Vec<(String, String)>> {
     Ok(file.sources)
 }
 
+/// Сохраняет порядок записей YAML для нумерации источников без цитат.
 fn sources_in_order<'de, D>(deserializer: D) -> std::result::Result<Vec<(String, String)>, D::Error>
 where
     D: Deserializer<'de>,
