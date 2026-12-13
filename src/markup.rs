@@ -1,4 +1,9 @@
 //! Разбор текстовых файлов с сохранением строк для сообщений об ошибках.
+//!
+//! Файл сначала проходит раскрытие пользовательских команд. Затем построчный
+//! разбор различает заголовки, окружения и склеиваемые строки абзацев. Текст
+//! внутри абзацев, подписей и ячеек представлен деревом встроенных элементов.
+//! Нумерацию и разрешение меток выполняет [модель документа](crate::model).
 
 mod definitions;
 mod lists;
@@ -13,6 +18,10 @@ use crate::config::valid_key;
 use crate::math::{self, Math};
 use std::path::{Path, PathBuf};
 
+/// Узел внутри абзаца, подписи, ячейки или текста сноски.
+///
+/// Ключи ссылок и цитат сохраняются до проверки документа. Номер сноски
+/// при разборе равен нулю и заменяется во втором проходе сборки.
 #[derive(Debug)]
 pub enum Inline {
     Text(String),
@@ -25,13 +34,16 @@ pub enum Inline {
     Footnote(Vec<Inline>, usize),
 }
 
+/// Содержимое одной ячейки таблицы.
 pub type Cell = Vec<Inline>;
 
+/// Разобранный блок и номер первой строки исходника, начиная с единицы.
 pub struct Located {
     pub line: usize,
     pub kind: SourceBlock,
 }
 
+/// Блок исходника до назначения номеров и загрузки связанных файлов.
 pub enum SourceBlock {
     Paragraph {
         text: Vec<Inline>,
@@ -63,6 +75,10 @@ pub enum SourceBlock {
     PageBreak,
 }
 
+/// Раскрывает и разбирает источник с общей для проекта таблицей команд.
+///
+/// Новые объявления остаются в таблице для последующих файлов. Ошибки
+/// блочного разбора привязываются к началу соответствующего блока.
 pub fn parse_file(path: &Path, definitions: &mut Definitions) -> Result<Vec<Located>> {
     let lines = definitions.expand_source(path)?;
     let mut parser = Parser {
@@ -79,6 +95,7 @@ pub fn parse_file(path: &Path, definitions: &mut Definitions) -> Result<Vec<Loca
     Ok(parser.blocks)
 }
 
+/// Курсор для совместного чтения одиночных строк и многострочных окружений.
 struct Parser<'a> {
     lines: &'a [SourceLine],
     current: usize,
@@ -86,6 +103,12 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    /// Продвигает курсор на следующий блок или через пустую строку.
+    ///
+    /// Блочная команда распознаётся по началу строки. В остальных случаях
+    /// строки склеиваются до пустой строки или следующей блочной команды.
+    /// Разбор встроенного текста может разделить этот фрагмент на несколько
+    /// абзацев по командам завершения абзаца.
     fn next(&mut self) -> Result<()> {
         let line = self.lines[self.current].number;
         let text = self.lines[self.current].text.trim();
@@ -207,6 +230,10 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Собирает выражение из остатка открывающей строки и последующих строк.
+    ///
+    /// Курсор останавливается после закрывающей строки; текст после
+    /// закрывающей команды считается ошибкой.
     fn equation(&mut self, tail: &str) -> Result<SourceBlock> {
         let mut expression = tail.to_owned();
         for line in &self.lines[self.current..] {
@@ -222,6 +249,10 @@ impl Parser<'_> {
         Err("не закрыто окружение equation".into())
     }
 
+    /// Читает подпись, метку и прямоугольную таблицу, по одной строке на ряд.
+    ///
+    /// Первая непустая строка задаёт число ячеек. Пустые строки пропускаются,
+    /// а конечная команда переноса ряда снимается до разбора ячеек.
     fn table(&mut self, mut tail: &str) -> Result<SourceBlock> {
         let caption = parse_inline(group(&mut tail)?, false, 0)?;
         let label = key(group(&mut tail)?)?.to_owned();
@@ -261,6 +292,7 @@ impl Parser<'_> {
     }
 }
 
+/// Извлекает метку блока перед передачей выражения математическому парсеру.
 fn parse_equation(expression: &str) -> Result<SourceBlock> {
     let (math, label) = if let Some((before, after)) = expression.split_once(r"\label") {
         let mut after = after;
@@ -275,6 +307,7 @@ fn parse_equation(expression: &str) -> Result<SourceBlock> {
     })
 }
 
+/// Проверяет, что после заголовка находится только необязательная метка.
 fn heading_label(mut tail: &str) -> Result<Option<String>> {
     tail = tail.trim();
     if tail.is_empty() {
@@ -288,6 +321,10 @@ fn heading_label(mut tail: &str) -> Result<Option<String>> {
     Err("после заголовка допускается только \\label{...}".into())
 }
 
+/// Разделяет строку таблицы по амперсандам верхнего уровня.
+///
+/// Экранированный амперсанд и амперсанд внутри группы или формулы
+/// остаются в ячейке. Проверку содержимого выполняет разбор встроенных узлов.
 fn split_cells(input: &str) -> Vec<&str> {
     let mut cells = Vec::new();
     let mut start = 0;
@@ -315,10 +352,12 @@ fn split_cells(input: &str) -> Vec<&str> {
     cells
 }
 
+/// Проверяет, должна ли строка завершить накопление текущего абзаца.
 fn is_block(text: &str) -> bool {
     command_name(text).is_some_and(is_block_command)
 }
 
+/// Перечисляет команды, значимые на уровне целых строк.
 fn is_block_command(name: &str) -> bool {
     matches!(
         name,
@@ -339,6 +378,7 @@ fn is_block_command(name: &str) -> bool {
     )
 }
 
+/// Проверяет, зарезервировано ли имя разметкой, формулами или препроцессором.
 fn is_builtin_command(name: &str) -> bool {
     is_block_command(name)
         || matches!(
@@ -358,12 +398,14 @@ fn is_builtin_command(name: &str) -> bool {
         || math::is_builtin_command(name)
 }
 
+/// Заглядывает в начало строки без продвижения курсора вызывающего кода.
 fn command_name(mut text: &str) -> Option<&str> {
     text.starts_with('\\')
         .then(|| control(&mut text).ok())
         .flatten()
 }
 
+/// Разбирает один склеенный фрагмент текста в непустые абзацы.
 fn parse_paragraphs(mut input: &str) -> Result<Vec<Vec<Inline>>> {
     let mut paragraphs = Vec::new();
     loop {
@@ -378,12 +420,20 @@ fn parse_paragraphs(mut input: &str) -> Result<Vec<Vec<Inline>>> {
     }
 }
 
+/// Разбирает текст одного аргумента команды, подписи или ячейки целиком.
 fn parse_inline(mut input: &str, notes: bool, depth: usize) -> Result<Vec<Inline>> {
     parse_span(&mut input, notes, depth, false)
 }
 
-// Блочный разбор останавливается на \par только на верхнем уровне текста.
-// Аргументы выделения, сноски и формулы разбираются по своим правилам.
+/// Считывает встроенные узлы, продвигая указатель на остаток текста.
+///
+/// При включённом `stop_at_par` разбор останавливается после `\par`
+/// верхнего уровня. Вложенное выделение наследует допуск сносок, а содержимое
+/// сноски разбирается с `notes = false`. Параметр `depth` ограничивает
+/// глубину рекурсивных вызовов для вложенных текстовых команд.
+///
+/// Последовательности обычных символов собираются в один текстовый узел.
+/// Команды, формулы и разрывы выводятся отдельными узлами в порядке чтения.
 fn parse_span(
     input: &mut &str,
     notes: bool,
@@ -450,12 +500,14 @@ fn parse_span(
     Ok(items)
 }
 
+/// Возвращает буквальный символ для поддерживаемой команды экранирования.
 fn escaped_character(name: &str) -> Option<char> {
     let mut chars = name.chars();
     let first = chars.next()?;
     (chars.next().is_none() && r"%$&#_{}~\ ".contains(first)).then_some(first)
 }
 
+/// Разбирает заголовок или метку пункта как текст с экранированием.
 fn plain(mut input: &str) -> Result<String> {
     let mut output = String::new();
     while let Some(ch) = input.chars().next() {
@@ -470,12 +522,18 @@ fn plain(mut input: &str) -> Result<String> {
     Ok(output)
 }
 
+/// Переносит накопленный текст в дерево без копирования строки.
 fn flush_text(text: &mut String, items: &mut Vec<Inline>) {
     if !text.is_empty() {
         items.push(Inline::Text(std::mem::take(text)));
     }
 }
 
+/// Считывает управляющее слово или одиночный управляющий символ.
+///
+/// Слово состоит из последовательности латинских букв, а управляющий символ
+/// занимает один символ Unicode. Возвращаемый срез не включает обратную черту.
+/// Курсор после успеха указывает на первый символ после команды.
 pub fn control<'a>(input: &mut &'a str) -> Result<&'a str> {
     let tail = input.strip_prefix('\\').ok_or("ожидалась команда")?;
     let first = tail
@@ -492,6 +550,11 @@ pub fn control<'a>(input: &mut &'a str) -> Result<&'a str> {
     Ok(&tail[..end])
 }
 
+/// Считывает аргумент в фигурных скобках с учётом вложенности.
+///
+/// Пробелы перед открывающей скобкой пропускаются, экранированные скобки
+/// считаются частью текста. Возвращает внутренний срез и продвигает
+/// курсор за закрывающую скобку только при успешном чтении группы.
 pub fn group<'a>(input: &mut &'a str) -> Result<&'a str> {
     let tail = input
         .trim_start()
@@ -520,6 +583,7 @@ pub fn group<'a>(input: &mut &'a str) -> Result<&'a str> {
     Err("не закрыта фигурная скобка".into())
 }
 
+/// Находит байтовую позицию первого разделителя вне экранированных пар.
 fn unescaped(input: &str, separator: char) -> Option<usize> {
     let mut escaped = false;
     for (index, symbol) in input.char_indices() {
@@ -534,10 +598,12 @@ fn unescaped(input: &str, separator: char) -> Option<usize> {
     None
 }
 
+/// Возвращает часть исходной строки до первого неэкранированного процента.
 fn without_comment(line: &str) -> &str {
     unescaped(line, '%').map_or(line, |index| &line[..index])
 }
 
+/// Проверяет ключ и формирует диагностическое сообщение для парсера.
 fn key(value: &str) -> Result<&str> {
     if valid_key(value) {
         Ok(value)
@@ -546,6 +612,7 @@ fn key(value: &str) -> Result<&str> {
     }
 }
 
+/// Проверяет, что после команды остались только пробельные символы.
 fn require_empty(tail: &str) -> Result<()> {
     if tail.trim().is_empty() {
         Ok(())

@@ -1,8 +1,16 @@
 //! Дерево формул, из которого строятся элементы Word и геометрия PDF.
+//!
+//! Разбор начинается с последовательности атомов. После атома считываются
+//! индекс и степень, а группы и аргументы команд разбираются рекурсивно.
+//! Результат хранит структуру формулы независимо от выходного формата.
 
 use crate::Result;
 use crate::markup::{control, group};
 
+/// Математическое дерево с рядами, дробями, корнями и индексами.
+///
+/// Узел индексов хранит общее основание и до двух аргументов. Текстовый
+/// узел может содержать символ, имя функции или текст аргумента команды.
 #[derive(Debug)]
 pub enum Math {
     Row(Vec<Math>),
@@ -16,6 +24,7 @@ pub enum Math {
     },
 }
 
+/// Разбирает формулу без внешних разделителей и проверяет, что она непустая.
 pub fn parse(input: &str) -> Result<Math> {
     let math = row(input, 0)?;
     if matches!(&math, Math::Row(items) if items.is_empty()) {
@@ -24,6 +33,10 @@ pub fn parse(input: &str) -> Result<Math> {
     Ok(math)
 }
 
+/// Разбирает ряд с необязательными индексом и степенью после каждого атома.
+///
+/// Индекс и степень относятся к тому же основанию, независимо от их порядка.
+/// Для каждого основания допустим один нижний и один верхний индекс.
 fn row(mut input: &str, depth: usize) -> Result<Math> {
     if depth > 64 {
         return Err("слишком глубокая вложенность формулы".into());
@@ -33,7 +46,6 @@ fn row(mut input: &str, depth: usize) -> Result<Math> {
         let base = atom(&mut input, depth)?;
         let mut sub = None;
         let mut sup = None;
-        // Индексы и степени относятся к предыдущему атому независимо от их порядка.
         loop {
             let input_next = input.trim_start();
             let slot = if let Some(after) = input_next.strip_prefix('_') {
@@ -63,6 +75,9 @@ fn row(mut input: &str, depth: usize) -> Result<Math> {
     Ok(Math::Row(items))
 }
 
+/// Продвигается через один символ, команду с аргументами или группу.
+///
+/// После вызова курсор остаётся перед следующим атомом или первым индексом.
 fn atom(input: &mut &str, depth: usize) -> Result<Math> {
     *input = input.trim_start();
     if input.starts_with('{') {
@@ -94,10 +109,12 @@ fn atom(input: &mut &str, depth: usize) -> Result<Math> {
     }))
 }
 
+/// Проверяет, зарезервировано ли имя математическим парсером.
 pub fn is_builtin_command(name: &str) -> bool {
     matches!(name, "frac" | "sqrt" | "text") || symbol(name).is_some()
 }
 
+/// Сопоставляет поддерживаемые команды символам Unicode и именам функций.
 fn symbol(name: &str) -> Option<&'static str> {
     Some(match name {
         "alpha" => "α",

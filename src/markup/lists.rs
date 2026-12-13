@@ -1,8 +1,12 @@
 //! Разбор окружений списков и общая модель пунктов для обоих форматов.
+//!
+//! Парсер сохраняет абзацы и явные метки пунктов. Номер пункта по порядку
+//! назначается экспортёром с учётом вида списка и наличия явной метки.
 
 use super::{Inline, Parser, command_name, control, group, parse_paragraphs, plain, require_empty};
 use crate::Result;
 
+/// Вид маркера по умолчанию для пунктов списка.
 #[derive(Clone, Copy)]
 pub enum ListKind {
     Itemize,
@@ -10,6 +14,7 @@ pub enum ListKind {
 }
 
 impl ListKind {
+    /// Возвращает имя окружения для проверки закрывающей команды.
     fn environment(self) -> &'static str {
         match self {
             Self::Itemize => "itemize",
@@ -18,19 +23,27 @@ impl ListKind {
     }
 }
 
+/// Символ маркированного пункта по умолчанию.
 pub const BULLET: &str = "•";
 
+/// Список с пунктами в порядке исходника.
 pub struct List {
     pub kind: ListKind,
     pub items: Vec<ListItem>,
 }
 
+/// Пункт с необязательной меткой, заменяющей маркер по умолчанию.
 pub struct ListItem {
     pub label: Option<String>,
     pub paragraphs: Vec<Vec<Inline>>,
 }
 
 impl Parser<'_> {
+    /// Считывает окружение до совпадающей закрывающей команды.
+    ///
+    /// Пустая строка закрывает только абзац пункта. Следующий пункт и конец
+    /// окружения дополнительно сохраняют завершённый пункт. Текст до первого
+    /// пункта, пустые пункты и вложенные окружения считаются ошибками.
     pub(super) fn list(&mut self, kind: ListKind, tail: &str) -> Result<List> {
         require_empty(tail)?;
         let name = kind.environment();
@@ -102,6 +115,7 @@ impl Parser<'_> {
     }
 }
 
+/// Превращает накопленные строки в абзацы и очищает буфер текущего текста.
 fn flush(text: &mut String, paragraphs: &mut Vec<Vec<Inline>>) -> Result<()> {
     paragraphs.extend(parse_paragraphs(text)?);
     text.clear();

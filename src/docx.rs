@@ -1,4 +1,9 @@
 //! Упаковка структуры документа в OOXML с редактируемыми полями Word.
+//!
+//! Сначала формируется XML тела и собираются используемые ресурсы. Затем
+//! тело, стили, нумерация, сноски и изображения упаковываются в ZIP вместе
+//! со связями и описаниями типов. Разбиение по страницам выполняет Word
+//! с учётом разрывов, заданных в документе.
 
 mod lists;
 
@@ -18,6 +23,7 @@ const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 
+/// Формирует DOCX в памяти из проверенной модели документа.
 pub fn render(document: &Document) -> Result<Vec<u8>> {
     let mut writer = Word {
         document,
@@ -30,6 +36,10 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
     writer.package(body)
 }
 
+/// Сборщик основного XML и ресурсов, на которые он ссылается.
+///
+/// Идентификаторы изображений и схем списков выводятся из порядка их сбора.
+/// Номера сносок приходят из общей модели документа.
 struct Word<'a> {
     document: &'a Document,
     notes: Vec<(usize, String)>,
@@ -39,6 +49,11 @@ struct Word<'a> {
 }
 
 impl Word<'_> {
+    /// Формирует содержимое тела от титульной страницы до свойств секции.
+    ///
+    /// Запрошенный разрыв страницы переносится на следующий выводимый абзац.
+    /// Заголовки получают стили, уровни и закладки, а нетекстовые блоки
+    /// записываются соответствующими элементами OOXML.
     fn body(&mut self) -> Result<String> {
         let doc = self.document;
         let mut out = String::new();
@@ -189,6 +204,7 @@ impl Word<'_> {
         Ok(out)
     }
 
+    /// Выводит записи библиографии и ставит закладку на каждое описание.
     fn bibliography_entries(&self, out: &mut String, mut new_page: bool) {
         for entry in &self.document.bibliography {
             let text = anchor_named(
@@ -201,6 +217,10 @@ impl Word<'_> {
         }
     }
 
+    /// Записывает поле оглавления и исходный результат с рабочими ссылками.
+    ///
+    /// Word может пересчитать поле с учётом итогового разбиения по страницам.
+    /// До пересчёта виден список заголовков, собранный из общей модели.
     fn contents(&self, out: &mut String, new_page: bool, headings: &[&Heading]) {
         let depth = self.document.project.contents.depth;
         paragraph(
@@ -237,6 +257,9 @@ impl Word<'_> {
         paragraph(out, "TocEnd", false, None, FIELD_END);
     }
 
+    /// Выводит редактируемую таблицу с равными столбцами и повторяемым первым рядом.
+    ///
+    /// Для рядов задаётся запрет разбиения между страницами.
     fn table(&mut self, out: &mut String, rows: &[Vec<Vec<Inline>>]) {
         let columns = rows[0].len();
         let width = twips(self.page_width);
@@ -283,6 +306,7 @@ impl Word<'_> {
         out.push_str("</w:tbl>");
     }
 
+    /// Собирает подпись из поля номера, его закладки и текста подписи.
     fn caption(&mut self, label: &str, caption: &[Inline], target: &Target) -> String {
         let number = anchor(target, &sequence(target, label));
         format!(
@@ -293,6 +317,11 @@ impl Word<'_> {
         )
     }
 
+    /// Преобразует встроенные элементы в текстовые фрагменты, поля и формулы.
+    ///
+    /// Рекурсивный обход передаёт флаги выделения во вложенный текст.
+    /// Перекрёстные ссылки становятся полями REF, цитаты ведут к закладкам
+    /// библиографии, а текст сноски накапливается для отдельной части пакета.
     fn inlines(&mut self, nodes: &[Inline], bold: bool, italic: bool) -> String {
         let mut out = String::new();
         let formatting = match (bold, italic) {
@@ -345,6 +374,10 @@ impl Word<'_> {
         out
     }
 
+    /// Записывает ZIP-пакет, его части, связи и объявления типов содержимого.
+    ///
+    /// Условные части создаются по собранным ресурсам и настройкам документа.
+    /// Связи документа связывают идентификаторы из XML с частями пакета.
     fn package(self, body: String) -> Result<Vec<u8>> {
         let zip = ZipWriter::new(Cursor::new(Vec::new()));
         let mut package = Package(zip);
@@ -444,6 +477,7 @@ impl Word<'_> {
         Ok(package.0.finish()?.into_inner())
     }
 
+    /// Записывает разделители сносок и абзацы, связанные по номерам с телом.
     fn footnotes(&self) -> String {
         let mut out = format!(
             r#"<w:footnotes xmlns:w="{W}" xmlns:m="{M}"><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"#
@@ -462,9 +496,11 @@ impl Word<'_> {
     }
 }
 
+/// ZIP-пакет OOXML, который строится в памяти.
 struct Package(ZipWriter<Cursor<Vec<u8>>>);
 
 impl Package {
+    /// Создаёт запись ZIP и записывает содержимое части.
     fn bytes(&mut self, name: &str, data: &[u8]) -> Result<()> {
         self.0.start_file(
             name,
@@ -474,6 +510,7 @@ impl Package {
         Ok(())
     }
 
+    /// Записывает XML-часть с декларацией UTF-8.
     fn xml(&mut self, name: &str, body: &str) -> Result<()> {
         self.bytes(
             name,
@@ -482,6 +519,7 @@ impl Package {
         )
     }
 
+    /// Записывает часть Word и дополняет описания её связи и типа.
     fn word_part(
         &mut self,
         id: &str,
@@ -501,6 +539,10 @@ impl Package {
     }
 }
 
+/// Формирует стили абзацев для стандартных ролей и именованных стилей проекта.
+///
+/// Стили заголовков содержат уровни структуры, используемые Word для
+/// навигации и обновления оглавления.
 fn styles(doc: &Document) -> String {
     let s = &doc.styles;
     let mut out = format!(r#"<w:styles xmlns:w="{W}">"#);
@@ -592,6 +634,7 @@ fn styles(doc: &Document) -> String {
     out
 }
 
+/// Записывает свойства стиля с переводом исходных размеров в единицы Word.
 fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) {
     let default = if default { r#" w:default="1""# } else { "" };
     let name = id.strip_prefix("Heading").map_or_else(
@@ -622,8 +665,13 @@ fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) 
     ).unwrap();
 }
 
+/// Идентификатор схемы и экземпляра иерархической нумерации заголовков.
 const HEADING_NUMBERING_ID: usize = 1;
 
+/// Формирует определения нумерации и затем ссылающиеся на них экземпляры.
+///
+/// У заголовков девять уровней с составным номером. Схемы списков записываются
+/// после схемы заголовков и получают отдельные идентификаторы.
 fn numbering(doc: &Document, list_numbering: &[ListNumbering]) -> String {
     let mut out = format!(
         r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="{HEADING_NUMBERING_ID}"><w:multiLevelType w:val="multilevel"/>"#
@@ -649,6 +697,7 @@ fn numbering(doc: &Document, list_numbering: &[ListNumbering]) -> String {
     out
 }
 
+/// Создаёт экземпляр нумерации со ссылкой на одноимённую схему.
 fn write_numbering_instance(out: &mut String, id: usize) {
     write!(
         out,
@@ -657,6 +706,7 @@ fn write_numbering_instance(out: &mut String, id: usize) {
     .unwrap();
 }
 
+/// Привязывает абзац к экземпляру нумерации и его уровню с нуля.
 fn write_numbering_properties(out: &mut String, id: usize, level: u8) {
     write!(
         out,
@@ -665,6 +715,9 @@ fn write_numbering_properties(out: &mut String, id: usize, level: u8) {
     .unwrap();
 }
 
+/// Записывает абзац со стилем, опциональным разрывом и уровнем заголовка.
+///
+/// Параметр `text` содержит уже сформированный вложенный XML.
 fn paragraph(out: &mut String, style: &str, page_break: bool, numbering: Option<u8>, text: &str) {
     write!(out, r#"<w:p><w:pPr><w:pStyle w:val="{style}"/>"#).unwrap();
     if page_break {
@@ -676,6 +729,7 @@ fn paragraph(out: &mut String, style: &str, page_break: bool, numbering: Option<
     write!(out, "</w:pPr>{text}</w:p>").unwrap();
 }
 
+/// Оборачивает математическое дерево в элемент Office Math.
 fn equation(math: &Math) -> String {
     let mut out = "<m:oMath>".to_owned();
     math_xml(&mut out, math);
@@ -683,6 +737,7 @@ fn equation(math: &Math) -> String {
     out
 }
 
+/// Рекурсивно переводит математические узлы в редактируемые элементы Word.
 fn math_xml(out: &mut String, math: &Math) {
     match math {
         Math::Text(text) => write!(
@@ -732,21 +787,25 @@ fn math_xml(out: &mut String, math: &Math) {
     }
 }
 
+/// Создаёт закладку с идентификатором и именем цели из модели.
 fn anchor(target: &Target, inner: &str) -> String {
     anchor_named(target.id, &target.bookmark(), inner)
 }
 
+/// Окружает готовый XML началом и концом одной закладки.
 fn anchor_named(id: usize, name: &str, inner: &str) -> String {
     format!(r#"<w:bookmarkStart w:id="{id}" w:name="{name}"/>{inner}<w:bookmarkEnd w:id="{id}"/>"#)
 }
 
+/// Оборачивает готовый XML ссылкой на внутреннюю закладку.
 fn hyperlink(anchor: &str, inner: &str) -> String {
     format!(r#"<w:hyperlink w:anchor="{anchor}">{inner}</w:hyperlink>"#)
 }
 
+/// Завершающая часть составного поля Word.
 const FIELD_END: &str = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
 
-// Сохранённый результат виден до того, как редактор обновит поле.
+/// Записывает начало поля, инструкцию и разделитель перед сохранённым результатом.
 fn field_start(instruction: &str) -> String {
     let instruction = xml(instruction);
     format!(
@@ -754,6 +813,7 @@ fn field_start(instruction: &str) -> String {
     )
 }
 
+/// Собирает составное поле с текстом, видимым до обновления редактором.
 fn field(instruction: &str, value: &str, formatting: &str) -> String {
     format!(
         "{}{}{FIELD_END}",
@@ -762,10 +822,12 @@ fn field(instruction: &str, value: &str, formatting: &str) -> String {
     )
 }
 
+/// Записывает номер объекта в поле SEQ со счётчиком соответствующего вида.
 fn sequence(target: &Target, label: &str) -> String {
     field(&format!(r"SEQ {label} \* ARABIC"), &target.value, "")
 }
 
+/// Записывает фрагмент текста Word с экранированием и сохранением пробелов.
 fn run(text: &str, formatting: &str) -> String {
     let text = xml(text);
     if formatting.is_empty() {
@@ -775,6 +837,7 @@ fn run(text: &str, formatting: &str) -> String {
     }
 }
 
+/// Экранирует символы, специальные для текста и атрибутов XML.
 fn xml(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -784,20 +847,24 @@ fn xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Переводит размер в двадцатые доли пункта для WordprocessingML.
 fn twips(points: f64) -> i64 {
     (points * 20.0).round() as i64
 }
 
+/// Переводит размер в английские метрические единицы для DrawingML.
 fn emu(points: f64) -> i64 {
     (points * 12700.0).round() as i64
 }
 
+/// Возвращает ширину текстовой области страницы в пунктах.
 fn text_width(doc: &Document) -> f64 {
     pt(doc.project.page.format.dimensions_mm().0
         - doc.project.page.margins_mm.left
         - doc.project.page.margins_mm.right)
 }
 
+/// Возвращает высоту текстовой области страницы в пунктах.
 fn text_height(doc: &Document) -> f64 {
     pt(doc.project.page.format.dimensions_mm().1
         - doc.project.page.margins_mm.top

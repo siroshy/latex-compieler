@@ -6,6 +6,11 @@ use crate::config::{Align, LIST_INDENT_MM, Style, pt};
 use crate::markup::{BULLET, List, ListKind};
 
 impl Layout<'_> {
+    /// Измеряет все маркеры и размещает текст списка с единым отступом.
+    ///
+    /// Явная метка заменяет маркер пункта и не продвигает счётчик. Маркер
+    /// рисуется при первом абзаце пункта, а остальные абзацы сохраняют
+    /// тот же отступ. Слишком широкая метка приводит к ошибке вёрстки.
     pub(super) fn list(&mut self, list: &List) -> Result<()> {
         let style = Style {
             first_line_mm: 0.0,

@@ -1,4 +1,9 @@
 //! Разбиение документа на страницы и отрисовка рассчитанного PDF.
+//!
+//! При вёрстке каждый элемент получает координаты, а каждая цель ссылки
+//! получает страницу. После завершения вёрстки Cairo рисует сохранённые
+//! элементы и может сразу поставить итоговые номера страниц в оглавлении.
+//! Размеры и координаты в модуле заданы в типографских пунктах.
 
 mod lists;
 mod text;
@@ -11,15 +16,16 @@ use image::DynamicImage;
 use std::collections::BTreeMap;
 use text::{Formula, Line, Paragraph, Text, Typesetter, link};
 
+/// Дополнительное место между основным текстом и блоком сносок.
 const NOTES_GAP: f64 = 10.0;
 
+/// Формирует PDF в памяти и возвращает байты после завершения потока Cairo.
 pub fn render(document: &Document) -> Result<Vec<u8>> {
     let (width, height) = document.project.page.format.dimensions_mm();
     let surface = PdfSurface::for_stream(pt(width), pt(height), Vec::<u8>::new())?;
     surface.set_metadata(PdfMetadata::Title, &document.project.title)?;
     let context = Context::new(&surface)?;
     let mut layout = Layout::new(document, &context);
-    // Сначала рассчитываем страницы и адреса заголовков, затем рисуем оглавление с готовыми номерами.
     layout.assemble()?;
     layout.draw(&surface)?;
     drop(layout);
@@ -33,6 +39,7 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
         .map_err(|_| "не удалось получить PDF".into())
 }
 
+/// Состояние вёрстки с геометрией страницы и номерами страниц для целей ссылок.
 struct Layout<'a> {
     text: Typesetter<'a>,
     pages: Vec<Page>,
@@ -44,6 +51,10 @@ struct Layout<'a> {
     page_height: f64,
 }
 
+/// План одной страницы с текущей вертикальной позицией и накопленными сносками.
+///
+/// Позиция основного текста растёт сверху вниз. Место для сносок резервируется
+/// от нижней границы, а сами сноски рисуются после объектов страницы.
 struct Page {
     y: f64,
     objects: Vec<Draw>,
@@ -51,6 +62,7 @@ struct Page {
     note_height: f64,
 }
 
+/// Элемент итоговой отрисовки или отложенная подстановка номера в оглавление.
 enum Draw {
     Line(Line, f64, f64),
     Formula(Formula, f64, f64),
@@ -65,6 +77,7 @@ enum Draw {
 }
 
 impl Page {
+    /// Создаёт пустую страницу с курсором на верхней границе текста.
     fn new(top: f64) -> Self {
         Self {
             y: top,
@@ -76,6 +89,7 @@ impl Page {
 }
 
 impl<'a> Layout<'a> {
+    /// Переводит геометрию из манифеста в пункты и создаёт первую страницу.
     fn new(document: &'a Document, context: &'a Context) -> Self {
         let page = &document.project.page;
         let (width, height) = page.format.dimensions_mm();
@@ -92,6 +106,10 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// Вёрстает титульную страницу, оглавление, тело и автоматическую библиографию.
+    ///
+    /// Номера страниц оглавления остаются отложенными до вызова [Self::draw].
+    /// Ошибка размещения основного блока привязывается к его исходнику.
     fn assemble(&mut self) -> Result<()> {
         let doc = self.text.document;
         if doc.project.title_page {
@@ -133,6 +151,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Размещает библиографические записи с отдельной целью для каждой цитаты.
     fn bibliography_entries(&mut self) -> Result<()> {
         let doc = self.text.document;
         for entry in &doc.bibliography {
@@ -145,6 +164,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Размещает заголовок оглавления и строки выбранных уровней.
     fn contents(&mut self, headings: &[&Heading]) -> Result<()> {
         let doc = self.text.document;
         let title = self.text.layout(
@@ -166,6 +186,10 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Вёрстает ссылку на заголовок, оставляя справа место для номера страницы.
+    ///
+    /// Длинная запись переносится, а позиция номера и начала пунктирного
+    /// заполнителя сохраняется у её последней строки.
     fn contents_row(&mut self, title: &str, target: String, level: u8) -> Result<()> {
         let mut style = self.text.document.styles.body.clone();
         let indent = pt(f64::from(level - 1) * 5.0).min(self.width * 0.3);
@@ -197,6 +221,10 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Выбирает способ размещения блока и применяет правила перехода страниц.
+    ///
+    /// У формулы резервируется место для её номера. Рисунок масштабируется
+    /// до доступной ширины и высоты, а изображение и подпись размещаются вместе.
     fn block(&mut self, kind: &BlockKind) -> Result<()> {
         let doc = self.text.document;
         match kind {
@@ -298,6 +326,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Составляет подпись с номером цели и измеряет её с заданным выравниванием.
     fn caption(
         &self,
         label: &str,
@@ -312,6 +341,11 @@ impl<'a> Layout<'a> {
         self.text.layout(text, &style, self.width)
     }
 
+    /// Измеряет ячейки равной ширины и размещает целые ряды на страницах.
+    ///
+    /// Высоту ряда определяет самая высокая ячейка с учётом внутренних полей.
+    /// Первый ряд повторяется после переноса. При первом размещении резервируется
+    /// место для подписи, первого ряда и первого ряда данных при его наличии.
     fn table(
         &mut self,
         rows: &[Vec<crate::markup::Cell>],
@@ -359,6 +393,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Размещает границы и текст одного ряда, затем продвигает курсор целиком.
     fn table_row(&mut self, cells: &[Paragraph], height: f64, cell_width: f64, padding: f64) {
         let row_top = self.page().y;
         for (index, cell) in cells.iter().enumerate() {
@@ -375,6 +410,7 @@ impl<'a> Layout<'a> {
         self.page_mut().y += height;
     }
 
+    /// Размещает обычный абзац без отдельного маркера и отступа блока.
     fn paragraph(
         &mut self,
         paragraph: Paragraph,
@@ -384,6 +420,11 @@ impl<'a> Layout<'a> {
         self.place_paragraph(paragraph, destination, keep, 0.0, None)
     }
 
+    /// Размещает измеренный абзац построчно, резервируя место для его сносок.
+    ///
+    /// При возможности параметр `keep` оставляет свободное место после первой
+    /// строки. Это используется для заголовков. Дополнительный отступ и маркер
+    /// задаются для списков. Маркер выравнивается по базовой линии первой строки.
     fn place_paragraph(
         &mut self,
         paragraph: Paragraph,
@@ -420,6 +461,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Сохраняет строку и переносит её сноски в список сносок текущей страницы.
     fn line(&mut self, mut line: Line, x: f64) {
         let page = self.page_mut();
         let y = page.y;
@@ -431,7 +473,10 @@ impl<'a> Layout<'a> {
         page.objects.push(Draw::Line(line, x, y));
     }
 
-    // Место для сносок резервируется вместе со строкой, где стоит их знак.
+    /// Проверяет, помещается ли элемент вместе с новыми сносками.
+    ///
+    /// Если места недостаточно, повторяет проверку после перехода страницы.
+    /// Для первой сноски на странице дополнительно резервирует зазор.
     fn ensure(&mut self, height: f64, notes: f64) -> Result<()> {
         let extra_notes = if notes > 0.0 && self.page().notes.is_empty() {
             NOTES_GAP
@@ -449,6 +494,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Возвращает свободную высоту с учётом уже размещённых сносок и зазора.
     fn available(&self) -> f64 {
         let page = self.page();
         let notes_gap = if page.notes.is_empty() {
@@ -459,6 +505,7 @@ impl<'a> Layout<'a> {
         self.bottom - page.y - page.note_height - notes_gap
     }
 
+    /// Запоминает страницу и вертикальную координату цели перекрёстной ссылки.
     fn destination(&mut self, destination: String) {
         self.destinations
             .insert(destination.clone(), self.pages.len());
@@ -468,22 +515,30 @@ impl<'a> Layout<'a> {
             .push(Draw::Destination(destination, y));
     }
 
+    /// Добавляет страницу, если на текущей уже размещены объекты.
     fn new_page(&mut self) {
         if !self.page().objects.is_empty() {
             self.pages.push(Page::new(self.top));
         }
     }
 
+    /// Возвращает текущую, последнюю страницу плана.
     fn page(&self) -> &Page {
         self.pages.last().expect("существует хотя бы одна страница")
     }
 
+    /// Возвращает текущую страницу для изменения.
     fn page_mut(&mut self) -> &mut Page {
         self.pages
             .last_mut()
             .expect("существует хотя бы одна страница")
     }
 
+    /// Рисует страницы, добавляет PDF-закладки и подставляет номера в оглавление.
+    ///
+    /// Иерархия закладок восстанавливается по уровням заголовков. После
+    /// объектов каждой страницы рисуются сноски и колонтитулы. На титульной
+    /// странице колонтитулы пропускаются.
     fn draw(&self, surface: &PdfSurface) -> Result<()> {
         let doc = self.text.document;
         let cr = self.text.context;
@@ -598,6 +653,7 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Размещает колонтитулы и номер страницы в пределах полей листа.
     fn furniture(&self, page_number: usize) -> Result<()> {
         let config = &self.text.document.project.page;
         let style = Style {
@@ -648,6 +704,7 @@ impl<'a> Layout<'a> {
     }
 }
 
+/// Формирует видимый заголовок, добавляя номер при его наличии.
 fn heading_title(heading: &Heading) -> String {
     if heading.target.kind == TargetKind::NumberedHeading {
         format!("{} {}", heading.target.value, heading.title)
@@ -656,6 +713,10 @@ fn heading_title(heading: &Heading) -> String {
     }
 }
 
+/// Переводит RGBA в ARGB Cairo с предварительным умножением цвета на альфу.
+///
+/// Каждая строка учитывает шаг поверхности Cairo, а пиксель записывается
+/// в порядке байтов платформы.
 fn cairo_image(image: &DynamicImage) -> Result<ImageSurface> {
     let rgba = image.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
