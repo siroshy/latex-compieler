@@ -202,7 +202,7 @@ fn load_template_info(path: &Path) -> Result<TemplateInfo> {
     let name = metadata.name.trim();
     if name.is_empty() || name != metadata.name || !valid_template_id(name) {
         return Err(format!(
-            "{}: поле name должно быть непустым именем шаблона без пробелов по краям и разделителей пути",
+            "{}: поле name должно быть непустым именем шаблона без пробелов и разделителей пути",
             metadata_path.display()
         )
         .into());
@@ -301,13 +301,16 @@ fn collect_template_files(
     Ok(())
 }
 
-/// Проверяет, что имя каталога шаблона пригодно для идентификатора.
+/// Проверяет, что имя шаблона пригодно для использования в командной строке.
+///
+/// Пробельные символы запрещены, чтобы имя можно было передавать в `--template`
+/// без разбиения на несколько аргументов оболочки.
 fn valid_template_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('.')
         && !id
             .chars()
-            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/' || ch == '\\')
 }
 
 /// Проверяет и копирует проект из `source_dir` в хранилище шаблонов.
