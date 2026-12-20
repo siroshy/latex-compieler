@@ -1,0 +1,72 @@
+name: PR check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Проверка параметров сборки
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Прочитать и проверить версию
+        id: version
+        shell: bash
+        run: |
+          version="$(tr -d '\r\n' < VERSION)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python scripts/deploy.py --check-version-only --version "$version"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Проверить Cargo.lock
+        shell: bash
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+      - name: Проверить отсутствие тега релиза
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Тег $tag уже существует. Поднимите версию в VERSION." >&2
+            exit 1
+          fi
+          if [ "$status" -ne 2 ]; then
+            echo "Не удалось проверить наличие тега $tag в origin (код $status)." >&2
+            exit "$status"
+          fi
+
+      - name: Записать результат проверки
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            echo "### Проверка параметров сборки"
+            echo ""
+            echo "- Версия: \`$VERSION\`"
+            echo "- \`VERSION\` совпадает с \`Cargo.toml\` и \`Cargo.lock\`"
+            echo "- Тег \`v$VERSION\` ещё не занят"
+          } >> "$GITHUB_STEP_SUMMARY"
