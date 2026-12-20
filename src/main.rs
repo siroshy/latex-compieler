@@ -16,6 +16,7 @@ mod markup;
 mod math;
 mod model;
 mod pdf;
+mod title_page;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

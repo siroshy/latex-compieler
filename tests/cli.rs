@@ -404,6 +404,159 @@ fn rejects_unknown_style_on_title_page() {
 }
 
 #[test]
+fn builds_gost_title_page_with_rows_rules_signatures_and_approval() {
+    let output = std::env::temp_dir().join(format!(
+        "latex-compiler-gost-title-page-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Проверка титульника по ГОСТ\ntitle_page: title_page.yaml\nstyle_files: [styles.yaml]\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("styles.yaml"),
+        "title_org:\n  line_spacing: 1\n  first_line_mm: 0\n  align: center\ntitle_approval:\n  size_pt: 13\n  line_spacing: 1\n  first_line_mm: 0\n  align: left\ntitle_approval_heading:\n  size_pt: 13\n  line_spacing: 1\n  first_line_mm: 0\n  align: center\n  bold: true\ntitle_signature:\n  size_pt: 13\n  line_spacing: 1\n  first_line_mm: 0\n  align: left\ntitle_cell:\n  line_spacing: 1\n  first_line_mm: 0\n  align: left\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("title_page.yaml"),
+        r#"enabled: true
+blocks:
+  - style: title_org
+    text: |
+      МИНОБРНАУКИ РОССИИ
+      «Государственный университет»
+  - spacer_mm: 10
+  - rule:
+      width_mm: 60
+      thickness_mm: 0.4
+      align: center
+  - row:
+      width_mm: 150
+      align: center
+      gap_mm: 5
+      columns:
+        - width: 1
+          blocks:
+            - style: title_cell
+              text: Левая колонка
+        - width: 2
+          blocks:
+            - approval:
+                style: title_approval
+                heading_style: title_approval_heading
+                role: Заведующий кафедрой
+                name: И. И. Иванов
+                date: «___» ____________ 20__ г.
+                width_mm: 80
+                align: left
+  - signature:
+      style: title_signature
+      role: Руководитель НИР
+      name: И. И. Иванов
+      date: «___» ____________ 20__ г.
+      widths: [3, 2, 3]
+  - signature:
+      style: title_signature
+      name: П. П. Петров
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\structsection{Введение}\nТекст.\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "МИНОБРНАУКИ РОССИИ",
+        "Государственный университет",
+        "Левая колонка",
+        "УТВЕРЖДАЮ",
+        "Заведующий кафедрой",
+        "И. И. Иванов",
+        "Руководитель НИР",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(body.contains("<w:tbl>"));
+    assert!(body.contains(r#"<w:bottom w:val="single""#));
+    assert!(body.contains(r#"<w:gridSpan w:val="2"/>"#));
+    assert_eq!(body.matches("П. П. Петров").count(), 1);
+    assert!(body.contains("«___» ____________ 20__ г."));
+}
+
+#[test]
+fn validates_extended_title_page_blocks() {
+    let output = std::env::temp_dir().join(format!(
+        "latex-compiler-title-validation-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Проверка ошибок титульника\ntitle_page: title_page.yaml\nstyle_files: [styles.yaml]\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(output.join("styles.yaml"), "base:\n  first_line_mm: 0\n").unwrap();
+    fs::write(output.join("text.tex"), "Текст.\n").unwrap();
+    let cases = [
+        (
+            "enabled: true\nblocks:\n  - row:\n      columns: []\n",
+            "row должен содержать хотя бы одну колонку",
+        ),
+        (
+            "enabled: true\nblocks:\n  - signature:\n      style: base\n      name: И. И. Иванов\n      widths: [1, 2, 3]\n",
+            "signature.widths должен содержать 2 значения",
+        ),
+        (
+            "enabled: true\nblocks:\n  - rule:\n      align: justify\n",
+            "rule.align допускает left, center или right",
+        ),
+        (
+            "enabled: true\nblocks:\n  - row:\n      columns:\n        - blocks:\n            - style: missing\n              text: Текст\n",
+            r#"стиль "missing" для титульной страницы не объявлен"#,
+        ),
+    ];
+    for (title_page, expected) in cases {
+        fs::write(output.join("title_page.yaml"), title_page).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success(),
+            "случай {expected:?} должен быть ошибкой"
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+}
+
+#[test]
 fn stores_cached_page_numbers_in_docx_contents() {
     let output =
         std::env::temp_dir().join(format!("latex-compiler-toc-pages-{}", std::process::id()));

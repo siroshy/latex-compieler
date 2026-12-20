@@ -4,6 +4,7 @@
 //! поля. После этого компилятор проверяет геометрию страницы и строит полные
 //! стили. PDF и DOCX получают одинаковые значения шрифтов, интервалов и полей.
 
+use crate::title_page::{TitlePage, TitlePageInput};
 use crate::{Result, read_text};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -47,133 +48,6 @@ struct Manifest {
     #[serde(default)]
     style_files: Vec<PathBuf>,
     bibliography: Option<PathBuf>,
-}
-
-/// Разметка титульной страницы после загрузки и проверки блоков.
-#[derive(Clone)]
-pub struct TitlePage {
-    pub enabled: bool,
-    pub blocks: Vec<TitlePageBlock>,
-}
-
-/// Блок титульной страницы: многострочный текст в именованном стиле или отступ.
-#[derive(Clone)]
-pub enum TitlePageBlock {
-    Text { style: String, text: String },
-    Spacer { mm: f64 },
-}
-
-/// Значение поля `title_page`: прежний флаг, путь к YAML или встроенный объект.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TitlePageInput {
-    Enabled(bool),
-    File(PathBuf),
-    Inline(TitlePageSpec),
-}
-
-impl Default for TitlePageInput {
-    fn default() -> Self {
-        Self::Enabled(false)
-    }
-}
-
-/// Содержимое отдельного `title_page.yaml` или встроенного объекта.
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct TitlePageSpec {
-    enabled: bool,
-    blocks: Vec<TitlePageBlockSpec>,
-}
-
-impl Default for TitlePageSpec {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            blocks: Vec::new(),
-        }
-    }
-}
-
-/// Необработанный блок титульника, где ровно один вариант задан в YAML.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TitlePageBlockSpec {
-    style: Option<String>,
-    text: Option<String>,
-    spacer_mm: Option<f64>,
-}
-
-impl TitlePageInput {
-    /// Загружает внешний файл разметки или разбирает встроенное значение.
-    fn resolve(self, root: &Path) -> Result<TitlePage> {
-        match self {
-            Self::Enabled(enabled) => Ok(TitlePage {
-                enabled,
-                blocks: Vec::new(),
-            }),
-            Self::File(path) => read_yaml::<TitlePageSpec>(&root.join(path))?.resolve(),
-            Self::Inline(spec) => spec.resolve(),
-        }
-    }
-}
-
-impl TitlePageSpec {
-    /// Проверяет описание титульника и превращает его в блоки для экспортёров.
-    fn resolve(self) -> Result<TitlePage> {
-        let mut blocks = Vec::with_capacity(self.blocks.len());
-        for (index, block) in self.blocks.into_iter().enumerate() {
-            blocks.push(block.resolve(index + 1)?);
-        }
-        Ok(TitlePage {
-            enabled: self.enabled,
-            blocks,
-        })
-    }
-}
-
-impl TitlePageBlockSpec {
-    /// Выбирает текст или отступ и проверяет параметры конкретного блока.
-    fn resolve(self, number: usize) -> Result<TitlePageBlock> {
-        match (self.style, self.text, self.spacer_mm) {
-            (Some(style), Some(text), None) => {
-                if !valid_key(&style) {
-                    return Err(format!(
-                        "блок титульной страницы №{number}: недопустимое имя стиля {style:?}"
-                    )
-                    .into());
-                }
-                let text = normalize_title_text(&text)
-                    .map_err(|error| format!("блок титульной страницы №{number}: {error}"))?;
-                Ok(TitlePageBlock::Text { style, text })
-            }
-            (None, None, Some(mm)) => {
-                if !mm.is_finite() || mm < 0.0 {
-                    return Err(format!(
-                        "блок титульной страницы №{number}: spacer_mm должен быть неотрицательным конечным числом"
-                    )
-                    .into());
-                }
-                Ok(TitlePageBlock::Spacer { mm })
-            }
-            _ => Err(format!(
-                "блок титульной страницы №{number}: укажи style и text либо spacer_mm"
-            )
-            .into()),
-        }
-    }
-}
-
-/// Удаляет завершающие переводы строк YAML и запрещает управляющие символы.
-fn normalize_title_text(value: &str) -> std::result::Result<String, &'static str> {
-    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.trim().is_empty() {
-        return Err("пустой текст");
-    }
-    if normalized.chars().any(|ch| ch.is_control() && ch != '\n') {
-        return Err("текст содержит управляющие символы");
-    }
-    Ok(normalized.trim_end_matches('\n').to_owned())
 }
 
 /// Подключаемый исходник и необязательный уровень его первого обычного заголовка.
@@ -560,10 +434,8 @@ impl Project {
             }
         }
         if self.title_page.enabled {
-            for block in &self.title_page.blocks {
-                if let TitlePageBlock::Text { style, .. } = block
-                    && !named.contains_key(style)
-                {
+            for style in self.title_page.style_names() {
+                if !named.contains_key(style) {
                     return Err(format!(
                         "стиль {style:?} для титульной страницы не объявлен в style_files"
                     )

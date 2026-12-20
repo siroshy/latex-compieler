@@ -1,0 +1,47 @@
+enabled: true
+blocks:
+  - style: title_org
+    text: |
+      МИНОБРНАУКИ РОССИИ
+      Федеральное государственное бюджетное образовательное учреждение
+      высшего образования
+      «Государственный университет»
+  - spacer_mm: 12
+  - approval:
+      style: title_approval
+      heading_style: title_approval_heading
+      heading: УТВЕРЖДАЮ
+      role: Заведующий кафедрой
+      name: И. И. Иванов
+      date: «___» ____________ 20__ г.
+      width_mm: 85
+      align: right
+  - spacer_mm: 18
+  - style: title_report
+    text: |
+      ОТЧЕТ
+      О НАУЧНО-ИССЛЕДОВАТЕЛЬСКОЙ РАБОТЕ
+  - spacer_mm: 8
+  - style: title_theme
+    text: |
+      Тема: Оценка антропогенной трансформации
+      и экологического состояния русла реки
+  - spacer_mm: 20
+  - signature:
+      style: title_signature
+      role: Руководитель НИР
+      name: И. И. Иванов
+      date: «___» ____________ 20__ г.
+      widths: [3, 2, 3]
+  - spacer_mm: 6
+  - signature:
+      style: title_signature
+      role: Исполнитель
+      name: П. П. Петров
+      date: «___» ____________ 20__ г.
+      widths: [3, 2, 3]
+  - spacer_mm: 24
+  - style: title_city
+    text: |
+      Москва
+      2026

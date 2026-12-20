@@ -9,8 +9,9 @@ mod lists;
 mod text;
 
 use crate::Result;
-use crate::config::{Align, Style, TitlePageBlock, pt};
+use crate::config::{Align, Style, pt};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
+use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
 use cairo::{Context, Format, ImageSurface, PdfMetadata, PdfOutline, PdfSurface};
 use image::DynamicImage;
 use std::collections::BTreeMap;
@@ -82,6 +83,7 @@ enum Draw {
     Formula(Formula, f64, f64),
     Image(ImageSurface, f64, f64, f64, f64),
     Border(f64, f64, f64, f64),
+    Rule(f64, f64, f64, f64),
     Destination(String, f64),
     ContentsPage {
         destination: String,
@@ -176,8 +178,9 @@ impl<'a> Layout<'a> {
     /// Размещает титульную страницу из блоков `title_page.yaml`.
     ///
     /// Пустой список блоков сохраняет прежнее поведение: вверху листа
-    /// выводится поле `title` стилем структурного заголовка. Блоки текста
-    /// используют именованные стили, а отступы задаются в миллиметрах.
+    /// выводится поле `title` стилем структурного заголовка. Остальные блоки
+    /// образуют дерево: строка сужает доступную область для колонок, а
+    /// подпись и гриф утверждения строятся поверх той же геометрии.
     fn title_page(&mut self) -> Result<()> {
         let doc = self.text.document;
         if doc.project.title_page.blocks.is_empty() {
@@ -189,26 +192,221 @@ impl<'a> Layout<'a> {
             self.paragraph(paragraph, None, 0.0)?;
             return Ok(());
         }
-        for block in &doc.project.title_page.blocks {
-            match block {
-                TitlePageBlock::Spacer { mm } => {
-                    let height = pt(*mm);
-                    if self.page().y + height > self.bottom + 0.001 {
-                        return Err("блоки титульной страницы не помещаются на лист".into());
-                    }
-                    self.page_mut().y += height;
-                }
-                TitlePageBlock::Text { style, text } => {
-                    let style = &doc.styles.named[style];
-                    let paragraph = self.text.layout(Text::multiline(text), style, self.width)?;
-                    if self.page().y + paragraph.height() > self.bottom + 0.001 {
-                        return Err("блоки титульной страницы не помещаются на лист".into());
-                    }
-                    self.paragraph(paragraph, None, 0.0)?;
-                }
-            }
+        let blocks = doc.project.title_page.blocks.clone();
+        self.title_blocks(&blocks)
+    }
+
+    /// Выводит последовательность блоков титульной страницы без переходов страниц.
+    fn title_blocks(&mut self, blocks: &[TitlePageBlock]) -> Result<()> {
+        for block in blocks {
+            self.title_block(block)?;
         }
         Ok(())
+    }
+
+    /// Размещает один блок титульника в текущей доступной области.
+    fn title_block(&mut self, block: &TitlePageBlock) -> Result<()> {
+        match block {
+            TitlePageBlock::Spacer { mm } => {
+                let height = pt(*mm);
+                if self.page().y + height > self.bottom + 0.001 {
+                    return Err("блоки титульной страницы не помещаются на лист".into());
+                }
+                self.page_mut().y += height;
+                Ok(())
+            }
+            TitlePageBlock::Text { style, text } => {
+                let style = &self.text.document.styles.named[style];
+                let paragraph = self.text.layout(Text::multiline(text), style, self.width)?;
+                if self.page().y + paragraph.height() > self.bottom + 0.001 {
+                    return Err("блоки титульной страницы не помещаются на лист".into());
+                }
+                self.paragraph(paragraph, None, 0.0)
+            }
+            TitlePageBlock::Rule {
+                width_mm,
+                thickness_mm,
+                align,
+            } => self.title_rule(*width_mm, *thickness_mm, *align),
+            TitlePageBlock::Row(row) => self.title_row(row),
+            TitlePageBlock::Signature(signature) => self.title_signature(signature),
+        }
+    }
+
+    /// Рисует горизонтальную линию в текущей доступной ширине.
+    fn title_rule(&mut self, width_mm: Option<f64>, thickness_mm: f64, align: Align) -> Result<()> {
+        let width = width_mm.map_or(self.width, pt);
+        if width > self.width + 0.001 {
+            return Err("линия титульной страницы шире доступной области".into());
+        }
+        let offset = match align {
+            Align::Center => (self.width - width) / 2.0,
+            Align::Right => self.width - width,
+            Align::Left | Align::Justify => 0.0,
+        };
+        let thickness = pt(thickness_mm);
+        if self.page().y + thickness > self.bottom + 0.001 {
+            return Err("блоки титульной страницы не помещаются на лист".into());
+        }
+        let x = self.left + offset;
+        let y = self.page().y;
+        self.page_mut()
+            .objects
+            .push(Draw::Rule(x, y, width, thickness));
+        self.page_mut().y += thickness;
+        Ok(())
+    }
+
+    /// Раскладывает вложенные блоки строки по колонкам на общем уровне.
+    ///
+    /// Каждая колонка временно получает собственную левую границу и ширину,
+    /// а после обхода строка занимает высоту самой высокой колонки.
+    fn title_row(&mut self, row: &TitlePageRow) -> Result<()> {
+        let total = row.width_mm.map_or(self.width, pt);
+        if total > self.width + 0.001 {
+            return Err("строка титульной страницы шире доступной области".into());
+        }
+        let gap = pt(row.gap_mm);
+        let count = row.columns.len();
+        let available = total - gap * (count.saturating_sub(1)) as f64;
+        if available <= 0.0 {
+            return Err("промежутки строки титульной страницы не оставляют места колонкам".into());
+        }
+        let weight_sum: f64 = row.columns.iter().map(|column| column.width).sum();
+        let widths = row
+            .columns
+            .iter()
+            .map(|column| available * column.width / weight_sum)
+            .collect::<Vec<_>>();
+        let offset = match row.align {
+            Align::Center => (self.width - total) / 2.0,
+            Align::Right => self.width - total,
+            Align::Left | Align::Justify => 0.0,
+        };
+        let base_left = self.left + offset;
+        let start_y = self.page().y;
+        let old_left = self.left;
+        let old_width = self.width;
+        let mut bottom_y = start_y;
+        let mut x = 0.0;
+        for (column, column_width) in row.columns.iter().zip(&widths) {
+            self.left = base_left + x;
+            self.width = *column_width;
+            self.page_mut().y = start_y;
+            if let Err(error) = self.title_blocks(&column.blocks) {
+                self.left = old_left;
+                self.width = old_width;
+                return Err(error);
+            }
+            bottom_y = bottom_y.max(self.page().y);
+            x += column_width + gap;
+        }
+        self.left = old_left;
+        self.width = old_width;
+        self.page_mut().y = bottom_y;
+        Ok(())
+    }
+
+    /// Размещает строку подписи с линией и необязательной датой под ней.
+    ///
+    /// Межстрочные и межабзацные интервалы именованного стиля применяются
+    /// к блоку целиком, чтобы части подписи оставались на одной базовой линии.
+    fn title_signature(&mut self, signature: &TitlePageSignature) -> Result<()> {
+        let style = &self.text.document.styles.named[&signature.style];
+        let before = style.before_pt;
+        let after = style.after_pt;
+        let mut inner_style = style.clone();
+        inner_style.before_pt = 0.0;
+        inner_style.after_pt = 0.0;
+        let gap = pt(signature.gap_mm);
+        let count = signature.widths.len();
+        let available = self.width - gap * (count.saturating_sub(1)) as f64;
+        if available <= 0.0 {
+            return Err("промежутки блока подписи не оставляют места колонкам".into());
+        }
+        let weight_sum: f64 = signature.widths.iter().sum();
+        let widths = signature
+            .widths
+            .iter()
+            .map(|weight| available * weight / weight_sum)
+            .collect::<Vec<_>>();
+        let mut xs = Vec::with_capacity(count);
+        let mut x = self.left;
+        for width in &widths {
+            xs.push(x);
+            x += width + gap;
+        }
+        let signature_index = usize::from(signature.role.is_some());
+        let name_index = signature_index + 1;
+        let role = signature
+            .role
+            .as_ref()
+            .map(|text| {
+                self.text
+                    .layout(Text::multiline(text), &inner_style, widths[0])
+            })
+            .transpose()?;
+        let name = self.text.layout(
+            Text::multiline(&signature.name),
+            &inner_style,
+            widths[name_index],
+        )?;
+        // Дата занимает ширину линии подписи и колонки фамилии: так
+        // стандартная строка «___» _________ 20__ г. не дробится на части.
+        let date_width = widths[signature_index] + gap + widths[name_index];
+        let date = signature
+            .date
+            .as_ref()
+            .map(|text| {
+                self.text
+                    .layout(Text::multiline(text), &inner_style, date_width)
+            })
+            .transpose()?;
+        let nominal = self
+            .text
+            .layout(Text::plain(" "), &inner_style, widths[signature_index])?;
+        let row_height = role
+            .as_ref()
+            .map_or(0.0, Paragraph::height)
+            .max(name.height())
+            .max(nominal.height());
+        let date_height = date.as_ref().map_or(0.0, Paragraph::height);
+        let start_y = self.page().y + before;
+        let end_y = start_y + row_height + date_height + after;
+        if end_y > self.bottom + 0.001 {
+            return Err("блоки титульной страницы не помещаются на лист".into());
+        }
+        if let Some(role) = &role {
+            self.title_lines(role, xs[0], start_y);
+        }
+        self.title_lines(&name, xs[name_index], start_y);
+        let baseline = role
+            .as_ref()
+            .and_then(|paragraph| paragraph.lines.first())
+            .or_else(|| name.lines.first())
+            .map_or(inner_style.size_pt, |line| line.baseline);
+        let rule_y = (start_y + baseline + 1.5).min(start_y + row_height - 0.5);
+        let thickness = pt(0.3);
+        self.page_mut().objects.push(Draw::Rule(
+            xs[signature_index],
+            rule_y,
+            widths[signature_index],
+            thickness,
+        ));
+        if let Some(date) = &date {
+            self.title_lines(date, xs[signature_index], start_y + row_height);
+        }
+        self.page_mut().y = end_y;
+        Ok(())
+    }
+
+    /// Добавляет строки готового абзаца в заданную точку без сдвига курсора.
+    fn title_lines(&mut self, paragraph: &Paragraph, x: f64, mut y: f64) {
+        for line in &paragraph.lines {
+            let height = line.height;
+            self.page_mut().objects.push(Draw::Line(line.clone(), x, y));
+            y += height;
+        }
     }
 
     /// Размещает заголовок оглавления и строки выбранных уровней.
@@ -634,6 +832,11 @@ impl<'a> Layout<'a> {
                         cr.set_line_width(0.5);
                         cr.rectangle(*x, *y, *width, *height);
                         cr.stroke()?;
+                    }
+                    Draw::Rule(x, y, width, height) => {
+                        cr.set_source_rgb(0.0, 0.0, 0.0);
+                        cr.rectangle(*x, *y, *width, *height);
+                        cr.fill()?;
                     }
                     Draw::Destination(name, y) => {
                         cr.tag_begin(

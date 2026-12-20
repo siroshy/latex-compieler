@@ -9,10 +9,11 @@ mod lists;
 
 use self::lists::ListNumbering;
 use crate::Result;
-use crate::config::{Align, Style, TitlePageBlock, pt};
+use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
 use crate::math::Math;
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
+use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
 use image::ImageFormat;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -77,7 +78,7 @@ impl Word<'_> {
                     &run(&doc.project.title, ""),
                 );
             } else {
-                self.title_page(&mut out);
+                self.title_page(&mut out)?;
             }
             new_page = true;
         }
@@ -505,17 +506,20 @@ impl Word<'_> {
     /// Записывает блоки титульной страницы из `title_page.yaml`.
     ///
     /// Текстовый блок становится абзацем именованного стиля с явными
-    /// переносами строк, а отступ — пустым абзацем с точной высотой строки.
-    fn title_page(&self, out: &mut String) {
-        for block in &self.document.project.title_page.blocks {
+    /// переносами строк, отступ — пустым абзацем с точной высотой строки,
+    /// строка колонок — таблицей без границ, а подпись собирается из
+    /// ячеек с нижней границей под линией.
+    fn title_page(&self, out: &mut String) -> Result<()> {
+        let width = twips(self.page_width);
+        self.title_blocks(out, &self.document.project.title_page.blocks, width)
+    }
+
+    /// Записывает последовательность блоков титульника в заданной ширине.
+    fn title_blocks(&self, out: &mut String, blocks: &[TitlePageBlock], width: i64) -> Result<()> {
+        for block in blocks {
             match block {
                 TitlePageBlock::Spacer { mm } => {
-                    let height = twips(pt(*mm));
-                    write!(
-                        out,
-                        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{height}" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr></w:p>"#
-                    )
-                    .unwrap();
+                    self.title_tiny_paragraph(out, mm_twips(*mm));
                 }
                 TitlePageBlock::Text { style, text } => {
                     paragraph(
@@ -526,8 +530,230 @@ impl Word<'_> {
                         &multiline_run(text),
                     );
                 }
+                TitlePageBlock::Rule {
+                    width_mm,
+                    thickness_mm,
+                    align,
+                } => self.title_rule(out, width, *width_mm, *thickness_mm, *align)?,
+                TitlePageBlock::Row(row) => self.title_row(out, width, row)?,
+                TitlePageBlock::Signature(signature) => {
+                    self.title_signature(out, width, signature)?;
+                }
             }
         }
+        Ok(())
+    }
+
+    /// Записывает пустой абзац с точной высотой строки для отступа.
+    fn title_tiny_paragraph(&self, out: &mut String, height: i64) {
+        write!(
+            out,
+            r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{height}" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr></w:p>"#
+        )
+        .unwrap();
+    }
+
+    /// Записывает линию как абзац с нижней границей и заданными отступами.
+    fn title_rule(
+        &self,
+        out: &mut String,
+        width: i64,
+        width_mm: Option<f64>,
+        thickness_mm: f64,
+        align: Align,
+    ) -> Result<()> {
+        let rule_width = width_mm.map_or(width, mm_twips);
+        if rule_width > width {
+            return Err("линия титульной страницы шире доступной области".into());
+        }
+        let left = match align {
+            Align::Center => (width - rule_width) / 2,
+            Align::Right => width - rule_width,
+            Align::Left | Align::Justify => 0,
+        };
+        let right = width - rule_width - left;
+        let height = mm_twips(thickness_mm).max(1);
+        let border = border_size(thickness_mm);
+        write!(
+            out,
+            r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="{border}" w:space="0" w:color="000000"/></w:pBdr><w:spacing w:before="0" w:after="0" w:line="{height}" w:lineRule="exact"/><w:ind w:left="{left}" w:right="{right}"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr></w:p>"#
+        )
+        .unwrap();
+        Ok(())
+    }
+
+    /// Записывает строку блоков как таблицу без границ с относительными колонками.
+    fn title_row(&self, out: &mut String, width: i64, row: &TitlePageRow) -> Result<()> {
+        let total = row.width_mm.map_or(width, mm_twips);
+        if total > width {
+            return Err("строка титульной страницы шире доступной области".into());
+        }
+        let gap = mm_twips(row.gap_mm);
+        let count = row.columns.len();
+        let available = total - gap * count.saturating_sub(1) as i64;
+        if available <= 0 {
+            return Err("промежутки строки титульной страницы не оставляют места колонкам".into());
+        }
+        let weights = row
+            .columns
+            .iter()
+            .map(|column| column.width)
+            .collect::<Vec<_>>();
+        let content = distribute(available, &weights);
+        let grid = content
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| cell + if index + 1 == count { 0 } else { gap })
+            .collect::<Vec<_>>();
+        let align = match row.align {
+            Align::Center => "center",
+            Align::Right => "right",
+            Align::Left | Align::Justify => "left",
+        };
+        write!(
+            out,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="{total}" w:type="dxa"/><w:jc w:val="{align}"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>"#
+        )
+        .unwrap();
+        for cell in &grid {
+            write!(out, r#"<w:gridCol w:w="{cell}"/>"#).unwrap();
+        }
+        out.push_str("</w:tblGrid><w:tr><w:trPr><w:cantSplit/></w:trPr>");
+        for (index, column) in row.columns.iter().enumerate() {
+            let cell_width = grid[index];
+            write!(
+                out,
+                r#"<w:tc><w:tcPr><w:tcW w:w="{cell_width}" w:type="dxa"/><w:vAlign w:val="top"/>"#
+            )
+            .unwrap();
+            if index + 1 < count {
+                write!(
+                    out,
+                    r#"<w:tcMar><w:right w:w="{gap}" w:type="dxa"/></w:tcMar>"#
+                )
+                .unwrap();
+            }
+            out.push_str("</w:tcPr>");
+            let before = out.len();
+            self.title_blocks(out, &column.blocks, content[index])?;
+            if out.len() == before {
+                title_empty_paragraph(out);
+            } else if out.ends_with("</w:tbl>") {
+                // Ячейка Word должна заканчиваться абзацем, а не вложенной таблицей.
+                title_empty_paragraph(out);
+            }
+            out.push_str("</w:tc>");
+        }
+        out.push_str("</w:tr></w:tbl>");
+        Ok(())
+    }
+
+    /// Записывает строку подписи как таблицу из одной или двух строк.
+    ///
+    /// В первой строке размещаются должность, линия подписи и фамилия.
+    /// Линия проводится нижней границей средней ячейки, а дата при наличии
+    /// выносится во вторую строку под ней.
+    fn title_signature(
+        &self,
+        out: &mut String,
+        width: i64,
+        signature: &TitlePageSignature,
+    ) -> Result<()> {
+        let count = signature.widths.len();
+        let gap = mm_twips(signature.gap_mm);
+        let available = width - gap * count.saturating_sub(1) as i64;
+        if available <= 0 {
+            return Err("промежутки блока подписи не оставляют места колонкам".into());
+        }
+        let content = distribute(available, &signature.widths);
+        let grid = content
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| cell + if index + 1 == count { 0 } else { gap })
+            .collect::<Vec<_>>();
+        let style = &self.document.styles.named[&signature.style];
+        let before = twips(style.before_pt);
+        let after = twips(style.after_pt);
+        let style_id = format!("Named_{}", signature.style);
+        let has_role = signature.role.is_some();
+        let signature_index = usize::from(has_role);
+        let name_index = signature_index + 1;
+
+        write!(
+            out,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="{width}" w:type="dxa"/><w:jc w:val="left"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>"#
+        )
+        .unwrap();
+        for cell in &grid {
+            write!(out, r#"<w:gridCol w:w="{cell}"/>"#).unwrap();
+        }
+        out.push_str("</w:tblGrid>");
+
+        // Первая строка: должность, зарезервированная линия и фамилия.
+        let row_after = if signature.date.is_some() { 0 } else { after };
+        out.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
+        for (index, &cell_width) in grid.iter().enumerate() {
+            let borders = if index == signature_index {
+                format!(
+                    r#"<w:tcBorders><w:bottom w:val="single" w:sz="{}" w:space="0" w:color="000000"/></w:tcBorders>"#,
+                    border_size(0.3)
+                )
+            } else {
+                String::new()
+            };
+            write!(
+                out,
+                r#"<w:tc><w:tcPr><w:tcW w:w="{cell_width}" w:type="dxa"/>{borders}"#
+            )
+            .unwrap();
+            if index + 1 < count {
+                write!(
+                    out,
+                    r#"<w:tcMar><w:right w:w="{gap}" w:type="dxa"/></w:tcMar>"#
+                )
+                .unwrap();
+            }
+            out.push_str(r#"<w:vAlign w:val="bottom"/></w:tcPr>"#);
+            let text = if has_role && index == 0 {
+                multiline_run(signature.role.as_deref().unwrap_or_default())
+            } else if index == name_index {
+                multiline_run(&signature.name)
+            } else {
+                String::new()
+            };
+            title_paragraph(out, &style_id, before, row_after, &text);
+            out.push_str("</w:tc>");
+        }
+        out.push_str("</w:tr>");
+
+        // Вторая строка нужна только при наличии даты под линией подписи.
+        // Дата занимает объединённые ячейки линии и фамилии, чтобы строка
+        // с датой не переносилась на узкую колонку подписи.
+        if let Some(date) = &signature.date {
+            out.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
+            if has_role {
+                write!(
+                    out,
+                    r#"<w:tc><w:tcPr><w:tcW w:w="{}" w:type="dxa"/><w:tcMar><w:right w:w="{gap}" w:type="dxa"/></w:tcMar></w:tcPr>"#,
+                    grid[0]
+                )
+                .unwrap();
+                title_paragraph(out, &style_id, 0, after, "");
+                out.push_str("</w:tc>");
+            }
+            let span = count - signature_index;
+            let date_width: i64 = grid[signature_index..].iter().sum();
+            write!(
+                out,
+                r#"<w:tc><w:tcPr><w:gridSpan w:val="{span}"/><w:tcW w:w="{date_width}" w:type="dxa"/></w:tcPr>"#
+            )
+            .unwrap();
+            title_paragraph(out, &style_id, 0, after, &multiline_run(date));
+            out.push_str("</w:tc>");
+            out.push_str("</w:tr>");
+        }
+        out.push_str("</w:tbl>");
+        Ok(())
     }
 
     /// Записывает разделители сносок и абзацы, связанные по номерам с телом.
@@ -920,6 +1146,52 @@ fn xml(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+/// Переводит миллиметры в двадцатые доли пункта для WordprocessingML.
+fn mm_twips(mm: f64) -> i64 {
+    twips(pt(mm))
+}
+
+/// Переводит толщину линии в восьмые доли пункта для границы Word.
+fn border_size(thickness_mm: f64) -> i64 {
+    ((pt(thickness_mm) * 8.0).round() as i64).clamp(2, 96)
+}
+
+/// Распределяет ширину между колонками пропорционально их весам.
+///
+/// Остаток от округления добавляется последней колонке, чтобы сумма
+/// ширин точно совпадала с доступной шириной.
+fn distribute(total: i64, weights: &[f64]) -> Vec<i64> {
+    let sum: f64 = weights.iter().sum();
+    let mut result = Vec::with_capacity(weights.len());
+    let mut used = 0;
+    for (index, weight) in weights.iter().enumerate() {
+        if index + 1 == weights.len() {
+            result.push(total - used);
+        } else {
+            let width = (total as f64 * weight / sum).round() as i64;
+            result.push(width);
+            used += width;
+        }
+    }
+    result
+}
+
+/// Записывает пустой абзац минимальной высоты для завершения ячейки таблицы.
+fn title_empty_paragraph(out: &mut String) {
+    out.push_str(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr></w:p>"#,
+    );
+}
+
+/// Записывает абзац титульника с явными интервалами до и после.
+fn title_paragraph(out: &mut String, style: &str, before: i64, after: i64, text: &str) {
+    write!(
+        out,
+        r#"<w:p><w:pPr><w:pStyle w:val="{style}"/><w:spacing w:before="{before}" w:after="{after}"/></w:pPr>{text}</w:p>"#
+    )
+    .unwrap();
 }
 
 /// Переводит размер в двадцатые доли пункта для WordprocessingML.

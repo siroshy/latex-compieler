@@ -1,5 +1,5 @@
 title: Пример отчёта об измерениях
-title_page: true
+title_page: title_page.yaml
 page:
   format: a4
   margins_mm:
