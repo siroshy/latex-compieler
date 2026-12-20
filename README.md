@@ -28,6 +28,7 @@ latex-compiler --help
 latex-compiler init
 latex-compiler init --template article
 latex-compiler init --list-templates
+latex-compiler install template
 latex-compiler check examples/report/project.yaml
 latex-compiler build examples/report/project.yaml
 latex-compiler build examples/report/project.yaml --format docx --out-dir build/word
@@ -125,6 +126,25 @@ latex-compiler init --list-templates
     ├── project.yaml
     └── main.tex
 ```
+
+### Установка собственного шаблона
+
+Чтобы добавить проект в хранилище шаблонов, перейдите в его каталог и выполните:
+
+```bash
+cd my-report
+latex-compiler install template
+```
+
+Именем шаблона становится имя текущего каталога, поэтому после установки он
+будет доступен как `latex-compiler init --template my-report`. Перед
+копированием компилятор проверяет структуру: в каталоге должны быть
+`project.yaml` и проходящий проверку проект (все его исходники, стили, рисунки и
+источники должны быть корректны), а необязательный `template.yaml` должен
+содержать допустимые поля `title` и `description`. При ошибке проверки,
+отсутствии `project.yaml` или наличии уже установленного шаблона с тем же именем
+установка отменяется, а хранилище не изменяется. Результаты сборки (`build/`,
+`dist/`), `.git` и временные файлы редакторов в шаблон не копируются.
 
 ## Как собирается документ
 
