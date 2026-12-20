@@ -142,6 +142,18 @@ python3 scripts/deploy.py --platform all
 используйте `--platform linux`, `--platform windows` или `--platform macos`.
 Каталог `dist/` исключён из Git.
 
+### Проверка pull request в `main`
+
+Workflow [`.github/workflows/pr-check.yml`](.github/workflows/pr-check.yml)
+запускается при открытии, обновлении или переоткрытии PR в `main` и проверяет
+формальные параметры до слияния:
+
+- `VERSION` содержит корректную semver-версию и совпадает с `Cargo.toml` и
+  `Cargo.lock`;
+- `Cargo.lock` согласован с `Cargo.toml` (`cargo metadata --locked`);
+- тег `v<версия>` ещё не существует, иначе публикация релиза после слияния
+  завершится ошибкой.
+
 ### Автоматический релиз при слиянии PR в `main`
 
 Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml)
