@@ -117,8 +117,9 @@ latex-compiler init --list-templates
 каталога `templates` исходников. Каталог также можно задать явно переменной
 окружения `LATEX_COMPILER_TEMPLATES_DIR`. Свой шаблон — это отдельный каталог
 внутри этого каталога с файлами проекта и обязательным `template.yaml` в корне.
-В `template.yaml` поле `name` задаёт имя шаблона для `--template`, а
-необязательные поля `title` и `description` выводятся в `init --list-templates`:
+В `template.yaml` поле `name` задаёт имя шаблона для `--template` и не должно
+содержать пробелов и разделителей пути, а необязательные поля `title` и
+`description` выводятся в `init --list-templates`:
 
 ```yaml
 name: my-report
@@ -147,7 +148,7 @@ latex-compiler install template
 может называться иначе. После установки шаблон будет доступен как
 `latex-compiler init --template my-report`. Перед копированием компилятор
 проверяет структуру: в каталоге должны быть обязательный `template.yaml` с
-непустым полем `name` и допустимыми `title` и `description`, а также
+непустым полем `name` без пробелов и допустимыми `title` и `description`, а также
 `project.yaml` и проходящий проверку проект (все его исходники, стили, рисунки и
 источники должны быть корректны). При ошибке проверки, отсутствии `template.yaml`
 или `project.yaml` либо наличии уже установленного шаблона с тем же именем
