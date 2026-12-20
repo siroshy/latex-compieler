@@ -181,6 +181,134 @@ fn loads_custom_user_templates() {
 }
 
 #[test]
+fn installs_current_project_as_user_template() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-install-template-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let source = root.join("my-template");
+    fs::create_dir_all(source.join("build")).unwrap();
+    fs::create_dir_all(source.join(".git")).unwrap();
+    fs::write(
+        source.join("template.yaml"),
+        "title: Мой шаблон\ndescription: Пользовательский шаблон.\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("project.yaml"),
+        "title: Мой проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(source.join("main.tex"), "Текст шаблона.\n").unwrap();
+    fs::write(source.join("build/old.pdf"), "old").unwrap();
+    fs::write(source.join(".git/HEAD"), "ref").unwrap();
+    fs::write(source.join("draft.tmp"), "temp").unwrap();
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let install = Command::new(binary)
+        .current_dir(&source)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let installed = templates.join("my-template");
+    assert!(installed.join("project.yaml").is_file());
+    assert!(installed.join("template.yaml").is_file());
+    assert!(installed.join("main.tex").is_file());
+    assert!(!installed.join("build").exists());
+    assert!(!installed.join(".git").exists());
+    assert!(!installed.join("draft.tmp").exists());
+
+    let list = Command::new(binary)
+        .current_dir(&root)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--list-templates"])
+        .output()
+        .expect("список шаблонов");
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("my-template — Мой шаблон"));
+
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let init = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--template", "my-template"])
+        .output()
+        .expect("init из пользовательского шаблона");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let check = Command::new(binary)
+        .current_dir(&project)
+        .arg("check")
+        .output()
+        .expect("проверка проекта");
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let repeated = Command::new(binary)
+        .current_dir(&source)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("повторная установка шаблона");
+    assert!(!repeated.status.success());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
+fn rejects_invalid_template_structure_on_install() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-install-invalid-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let without_manifest = root.join("without-manifest");
+    fs::create_dir(&without_manifest).unwrap();
+    let missing = Command::new(binary)
+        .current_dir(&without_manifest)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!missing.status.success());
+    assert!(!templates.join("without-manifest").exists());
+
+    let broken = root.join("broken-template");
+    fs::create_dir(&broken).unwrap();
+    fs::write(
+        broken.join("project.yaml"),
+        "title: Сломанный проект\nfiles:\n  - path: missing.tex\n",
+    )
+    .unwrap();
+    let invalid = Command::new(binary)
+        .current_dir(&broken)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!invalid.status.success());
+    assert!(!templates.join("broken-template").exists());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
 fn builds_both_formats_from_the_same_project() {
     let output = std::env::temp_dir().join(format!("latex-compiler-test-{}", std::process::id()));
     fs::create_dir(&output).expect("временная папка для результатов");
