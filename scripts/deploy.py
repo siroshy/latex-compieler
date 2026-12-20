@@ -217,6 +217,51 @@ def sync_version(version: str) -> None:
         log(f"Cargo.lock: version обновлена до {version}")
 
 
+def cargo_manifest_version() -> str:
+    lines = (ROOT / "Cargo.toml").read_text(encoding="utf-8").splitlines()
+    in_package = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == "[package]":
+            in_package = True
+            continue
+        if in_package and stripped.startswith("["):
+            in_package = False
+        if in_package:
+            match = re.match(r'^\s*version\s*=\s*"([^"]+)"', line)
+            if match:
+                return match.group(1)
+    raise DeployError("В Cargo.toml не найдена секция [package] с полем version")
+
+
+def cargo_lock_version() -> str:
+    lines = (ROOT / "Cargo.lock").read_text(encoding="utf-8").splitlines()
+    in_our_package = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == "[[package]]":
+            in_our_package = False
+        elif stripped == f'name = "{APP_NAME}"':
+            in_our_package = True
+        elif in_our_package:
+            match = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+            if match:
+                return match.group(1)
+    raise DeployError(f"В Cargo.lock не найден пакет {APP_NAME}")
+
+
+def check_version_synced(version: str) -> None:
+    """Проверяет, что Cargo.toml и Cargo.lock уже содержат версию из VERSION."""
+    manifest = cargo_manifest_version()
+    lock = cargo_lock_version()
+    if manifest != version or lock != version:
+        raise DeployError(
+            f"Версия в VERSION ({version}) не совпадает с Cargo.toml ({manifest}) "
+            f"и Cargo.lock ({lock}). Обновите version или запустите "
+            "scripts/deploy.py локально для синхронизации."
+        )
+
+
 def numeric_version(version: str) -> str:
     parts = version.split("-", 1)[0].split("+", 1)[0].split(".")
     numbers = [int(part) for part in parts]
@@ -497,6 +542,81 @@ def collect_windows_dlls(
     return sorted(copied.values())
 
 
+def sign_windows(path: Path) -> None:
+    """Подписывает файл Authenticode, если заданы переменные сертификата."""
+    certificate = os.environ.get("WINDOWS_SIGN_CERTIFICATE", "").strip()
+    if not certificate:
+        return
+    password = os.environ.get("WINDOWS_CERTIFICATE_PASSWORD", "")
+    signtool = os.environ.get("SIGNTOOL") or shutil.which("signtool.exe")
+    if not signtool and os.name == "nt":
+        signtool = shutil.which("signtool")
+    if not signtool or not Path(signtool).is_file():
+        raise DeployError(
+            "Задан WINDOWS_SIGN_CERTIFICATE, но не найден signtool.exe. "
+            "Установите Windows SDK или задайте переменную SIGNTOOL."
+        )
+    command = [
+        signtool,
+        "sign",
+        "/fd",
+        "SHA256",
+        "/tr",
+        "http://timestamp.digicert.com",
+        "/td",
+        "SHA256",
+        "/f",
+        certificate,
+    ]
+    if password:
+        command.extend(["/p", password])
+    command.append(str(path))
+    log(f"Подпись Windows: {path.name}")
+    run(command)
+
+
+def notary_credentials() -> tuple[str, str, str] | None:
+    apple_id = os.environ.get("MACOS_NOTARY_APPLE_ID", "").strip()
+    team_id = os.environ.get("MACOS_NOTARY_TEAM_ID", "").strip()
+    password = os.environ.get("MACOS_NOTARY_PASSWORD", "")
+    if not any((apple_id, team_id, password)):
+        return None
+    if not all((apple_id, team_id, password)):
+        raise DeployError(
+            "Для нотаризации macOS задайте MACOS_NOTARY_APPLE_ID, "
+            "MACOS_NOTARY_TEAM_ID и MACOS_NOTARY_PASSWORD."
+        )
+    return apple_id, team_id, password
+
+
+def notarize_macos(path: Path, *, staple: bool = True) -> bool:
+    credentials = notary_credentials()
+    if credentials is None:
+        return False
+    apple_id, team_id, password = credentials
+    xcrun = shutil.which("xcrun")
+    if xcrun is None:
+        raise DeployError("Для нотаризации macOS не найдена команда xcrun")
+    run(
+        [
+            xcrun,
+            "notarytool",
+            "submit",
+            str(path),
+            "--apple-id",
+            apple_id,
+            "--team-id",
+            team_id,
+            "--password",
+            password,
+            "--wait",
+        ]
+    )
+    if staple:
+        run([xcrun, "stapler", "staple", str(path)])
+    return True
+
+
 def build_windows(version: str, msys2_root: Path) -> Path:
     if sys.platform != "win32":
         raise DeployError("Платформа windows собирается только на Windows")
@@ -539,6 +659,7 @@ def build_windows(version: str, msys2_root: Path) -> Path:
         stage = Path(temp) / "stage"
         stage.mkdir()
         shutil.copy2(binary, stage / "latex-compiler.exe")
+        sign_windows(stage / "latex-compiler.exe")
         dlls = collect_windows_dlls(binary, stage, msys2_root)
         log(f"Скопировано DLL зависимостей: {len(dlls)}")
         copy_docs(stage)
@@ -564,6 +685,7 @@ def build_windows(version: str, msys2_root: Path) -> Path:
         installer = out_dir / f"{base_name}.exe"
         if not installer.is_file():
             raise DeployError(f"Inno Setup не создал установщик {installer}")
+        sign_windows(installer)
     write_checksums(out_dir)
     return out_dir
 
@@ -645,12 +767,53 @@ def build_macos(version: str) -> Path:
     with (contents / "Info.plist").open("wb") as plist_file:
         plistlib.dump(plist, plist_file)
 
+    identity = os.environ.get("MACOS_SIGN_IDENTITY", "").strip()
     codesign = shutil.which("codesign")
-    if codesign:
+    if identity:
+        if codesign is None:
+            raise DeployError("Задан MACOS_SIGN_IDENTITY, но не найдена команда codesign")
+        run(
+            [
+                codesign,
+                "--force",
+                "--deep",
+                "--options",
+                "runtime",
+                "--timestamp",
+                "--sign",
+                identity,
+                str(app),
+            ]
+        )
+    elif codesign:
         run([codesign, "--force", "--deep", "--sign", "-", str(app)])
 
-    zip_path = out_dir / f"{APP_NAME}-{version}-macos-{architecture}.zip"
     ditto = shutil.which("ditto")
+    has_notary = notary_credentials() is not None
+    if has_notary:
+        if ditto is None:
+            raise DeployError("Для нотаризации macOS не найдена команда ditto")
+        with tempfile.TemporaryDirectory(prefix="latex-compiler-notary-") as temp:
+            notary_zip = Path(temp) / "latex-compiler.zip"
+            run(
+                [
+                    ditto,
+                    "-c",
+                    "-k",
+                    "--sequesterRsrc",
+                    "--keepParent",
+                    str(app),
+                    str(notary_zip),
+                ]
+            )
+            if not notarize_macos(notary_zip, staple=False):
+                raise DeployError("Не удалось запустить нотаризацию приложения macOS")
+        xcrun = shutil.which("xcrun")
+        if xcrun is None:
+            raise DeployError("Для staple приложения macOS не найдена команда xcrun")
+        run([xcrun, "stapler", "staple", str(app)])
+
+    zip_path = out_dir / f"{APP_NAME}-{version}-macos-{architecture}.zip"
     if ditto:
         run(
             [
@@ -685,6 +848,8 @@ def build_macos(version: str) -> Path:
                 str(dmg_path),
             ]
         )
+        if has_notary:
+            notarize_macos(dmg_path)
     write_checksums(out_dir)
     return out_dir
 
@@ -837,6 +1002,16 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("MSYS2_ROOT", r"C:\msys64"),
         help=r"каталог MSYS2 для сборки Windows (по умолчанию C:\msys64)",
     )
+    parser.add_argument(
+        "--check-version",
+        action="store_true",
+        help="не изменять Cargo.toml и Cargo.lock, а завершаться ошибкой при расхождении",
+    )
+    parser.add_argument(
+        "--check-version-only",
+        action="store_true",
+        help="только проверить согласованность версии и завершить работу",
+    )
     return parser.parse_args()
 
 
@@ -849,7 +1024,14 @@ def main() -> int:
                 f"VERSION содержит {version!r}, а ожидалась версия "
                 f"{args.expected_version!r}"
             )
-        sync_version(version)
+        if args.check_version_only:
+            check_version_synced(version)
+            log(f"Версия {version} согласована с Cargo.toml и Cargo.lock")
+            return 0
+        if args.check_version:
+            check_version_synced(version)
+        else:
+            sync_version(version)
         if args.platform == "all":
             deploy_via_github(version)
             return 0
