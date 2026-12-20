@@ -20,6 +20,167 @@ fn prints_compiler_version() {
 }
 
 #[test]
+fn lists_templates_and_initializes_default_project() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-init-default-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let project = root.join("project");
+    fs::create_dir(&project).expect("каталог проекта");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let list = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--list-templates"])
+        .output()
+        .expect("запуск списка шаблонов");
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list_output = String::from_utf8_lossy(&list.stdout);
+    for id in ["project", "report", "coursework", "thesis", "article"] {
+        assert!(list_output.contains(id), "в списке нет шаблона {id}");
+    }
+    assert!(list_output.contains("(по умолчанию)"));
+
+    let init = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .arg("init")
+        .output()
+        .expect("запуск init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(project.join("project.yaml").is_file());
+    assert!(project.join("main.tex").is_file());
+    // Служебный файл метаданных не должен попадать в создаваемый проект.
+    assert!(!project.join("template.yaml").exists());
+    // Встроенные шаблоны скопированы в пользовательский каталог.
+    assert!(templates.join("project").join("project.yaml").is_file());
+
+    let check = Command::new(binary)
+        .current_dir(&project)
+        .arg("check")
+        .output()
+        .expect("проверка проекта");
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let repeated = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .arg("init")
+        .output()
+        .expect("повторный init");
+    assert!(!repeated.status.success());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
+fn initializes_all_builtin_templates() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-init-all-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+    for id in ["project", "report", "coursework", "thesis", "article"] {
+        let project = root.join(id);
+        fs::create_dir(&project).expect("каталог проекта");
+        let init = Command::new(binary)
+            .current_dir(&project)
+            .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+            .args(["init", "--template", id])
+            .output()
+            .expect("запуск init");
+        assert!(
+            init.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let check = Command::new(binary)
+            .current_dir(&project)
+            .arg("check")
+            .output()
+            .expect("проверка проекта");
+        assert!(
+            check.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
+fn loads_custom_user_templates() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-init-custom-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let custom = templates.join("custom");
+    fs::create_dir_all(&custom).expect("каталог пользовательского шаблона");
+    fs::write(
+        custom.join("template.yaml"),
+        "title: Свой шаблон\ndescription: Пользовательский шаблон.\n",
+    )
+    .unwrap();
+    fs::write(
+        custom.join("project.yaml"),
+        "title: Свой проект\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        custom.join("text.tex"),
+        "Текст пользовательского проекта.\n",
+    )
+    .unwrap();
+    let project = root.join("project");
+    fs::create_dir(&project).expect("каталог проекта");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let list = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates"])
+        .output()
+        .expect("запуск списка шаблонов");
+    assert!(list.status.success());
+    let list_output = String::from_utf8_lossy(&list.stdout);
+    assert!(list_output.contains("custom — Свой шаблон"));
+
+    let init = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--template=custom"])
+        .output()
+        .expect("запуск init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(project.join("project.yaml").is_file());
+    assert!(project.join("text.tex").is_file());
+    assert!(!project.join("template.yaml").exists());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
 fn builds_both_formats_from_the_same_project() {
     let output = std::env::temp_dir().join(format!("latex-compiler-test-{}", std::process::id()));
     fs::create_dir(&output).expect("временная папка для результатов");
