@@ -132,11 +132,11 @@ fn loads_custom_user_templates() {
     ));
     fs::create_dir_all(&root).expect("временная папка теста");
     let templates = root.join("user-templates");
-    let custom = templates.join("custom");
+    let custom = templates.join("custom-source");
     fs::create_dir_all(&custom).expect("каталог пользовательского шаблона");
     fs::write(
         custom.join("template.yaml"),
-        "title: Свой шаблон\ndescription: Пользовательский шаблон.\n",
+        "name: custom\ntitle: Свой шаблон\ndescription: Пользовательский шаблон.\n",
     )
     .unwrap();
     fs::write(
@@ -188,12 +188,12 @@ fn installs_current_project_as_user_template() {
     ));
     fs::create_dir_all(&root).expect("временная папка теста");
     let templates = root.join("user-templates");
-    let source = root.join("my-template");
+    let source = root.join("source-project");
     fs::create_dir_all(source.join("build")).unwrap();
     fs::create_dir_all(source.join(".git")).unwrap();
     fs::write(
         source.join("template.yaml"),
-        "title: Мой шаблон\ndescription: Пользовательский шаблон.\n",
+        "name: my-template\ntitle: Мой шаблон\ndescription: Пользовательский шаблон.\n",
     )
     .unwrap();
     fs::write(
@@ -279,19 +279,49 @@ fn rejects_invalid_template_structure_on_install() {
     let templates = root.join("user-templates");
     let binary = env!("CARGO_BIN_EXE_latex-compiler");
 
-    let without_manifest = root.join("without-manifest");
-    fs::create_dir(&without_manifest).unwrap();
+    let without_metadata = root.join("without-metadata");
+    fs::create_dir(&without_metadata).unwrap();
+    fs::write(
+        without_metadata.join("project.yaml"),
+        "title: Проект без метаданных\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(without_metadata.join("main.tex"), "Текст.\n").unwrap();
     let missing = Command::new(binary)
-        .current_dir(&without_manifest)
+        .current_dir(&without_metadata)
         .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
         .args(["install", "template"])
         .output()
         .expect("запуск install template");
     assert!(!missing.status.success());
-    assert!(!templates.join("without-manifest").exists());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("template.yaml"));
+    assert!(!templates.join("without-metadata").exists());
+
+    let without_name = root.join("without-name");
+    fs::create_dir(&without_name).unwrap();
+    fs::write(without_name.join("template.yaml"), "title: Без имени\n").unwrap();
+    fs::write(
+        without_name.join("project.yaml"),
+        "title: Проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(without_name.join("main.tex"), "Текст.\n").unwrap();
+    let invalid_metadata = Command::new(binary)
+        .current_dir(&without_name)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!invalid_metadata.status.success());
+    assert!(!templates.join("without-name").exists());
 
     let broken = root.join("broken-template");
     fs::create_dir(&broken).unwrap();
+    fs::write(
+        broken.join("template.yaml"),
+        "name: broken-template\ntitle: Сломанный шаблон\n",
+    )
+    .unwrap();
     fs::write(
         broken.join("project.yaml"),
         "title: Сломанный проект\nfiles:\n  - path: missing.tex\n",
