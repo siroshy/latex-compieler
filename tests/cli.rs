@@ -403,6 +403,62 @@ fn rejects_unknown_style_on_title_page() {
     );
 }
 
+#[test]
+fn stores_cached_page_numbers_in_docx_contents() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-toc-pages-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Проверка оглавления\ntitle_page: true\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\structsection{Введение}\nТекст введения.\n\n\\section{Методы}\nТекст методов.\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let docx = docx.unwrap();
+    let body = document_xml(&docx);
+    for (bookmark, page) in [("Target1", "3"), ("Target2", "4")] {
+        let link = format!(r#"<w:hyperlink w:anchor="{bookmark}">"#);
+        let anchor = body.find(&link).unwrap();
+        let start = body[..anchor].rfind("<w:p>").unwrap();
+        let end = anchor + body[anchor..].find("</w:p>").unwrap();
+        let entry = &body[start..end];
+        assert!(
+            entry.contains(r#"w:leader="dot""#),
+            "нет табулятора: {entry}"
+        );
+        assert!(entry.contains("<w:tab/>"), "нет перехода к номеру: {entry}");
+        assert!(
+            entry.contains(&format!(">{page}</w:t>")),
+            "неверный номер страницы: {entry}"
+        );
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    let mut settings = String::new();
+    archive
+        .by_name("word/settings.xml")
+        .unwrap()
+        .read_to_string(&mut settings)
+        .unwrap();
+    assert!(settings.contains(r#"<w:updateFields w:val="true"/>"#));
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();

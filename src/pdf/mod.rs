@@ -39,6 +39,20 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
         .map_err(|_| "не удалось получить PDF".into())
 }
 
+/// Вычисляет номера страниц закладок по вёрстке PDF.
+///
+/// Возвращает соответствие имени закладки (`TargetN`, `Bibliography`) и
+/// номера страницы, начиная с единицы. Экспортёр DOCX использует эти номера
+/// как сохранённый результат поля оглавления до его обновления в редакторе.
+pub fn page_numbers(document: &Document) -> Result<BTreeMap<String, usize>> {
+    let (width, height) = document.project.page.format.dimensions_mm();
+    let surface = PdfSurface::for_stream(pt(width), pt(height), Vec::<u8>::new())?;
+    let context = Context::new(&surface)?;
+    let mut layout = Layout::new(document, &context);
+    layout.assemble()?;
+    Ok(layout.destinations)
+}
+
 /// Состояние вёрстки с геометрией страницы и номерами страниц для целей ссылок.
 struct Layout<'a> {
     text: Typesetter<'a>,

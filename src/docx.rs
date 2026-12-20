@@ -14,6 +14,7 @@ use crate::markup::Inline;
 use crate::math::Math;
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use image::ImageFormat;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
 use zip::ZipWriter;
@@ -25,12 +26,18 @@ const M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 
 /// Формирует DOCX в памяти из проверенной модели документа.
 pub fn render(document: &Document) -> Result<Vec<u8>> {
+    let page_numbers = if document.project.contents.enabled {
+        crate::pdf::page_numbers(document)?
+    } else {
+        BTreeMap::new()
+    };
     let mut writer = Word {
         document,
         notes: Vec::new(),
         images: Vec::new(),
         list_numbering: Vec::new(),
         page_width: text_width(document),
+        page_numbers,
     };
     let body = writer.body()?;
     writer.package(body)
@@ -39,13 +46,15 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
 /// Сборщик основного XML и ресурсов, на которые он ссылается.
 ///
 /// Идентификаторы изображений и схем списков выводятся из порядка их сбора.
-/// Номера сносок приходят из общей модели документа.
+/// Номера сносок приходят из общей модели документа. Номера страниц
+/// заголовков нужны для сохранённого результата поля оглавления.
 struct Word<'a> {
     document: &'a Document,
     notes: Vec<(usize, String)>,
     images: Vec<Vec<u8>>,
     list_numbering: Vec<ListNumbering>,
     page_width: f64,
+    page_numbers: BTreeMap<String, usize>,
 }
 
 impl Word<'_> {
@@ -223,8 +232,9 @@ impl Word<'_> {
 
     /// Записывает поле оглавления и исходный результат с рабочими ссылками.
     ///
-    /// Word может пересчитать поле с учётом итогового разбиения по страницам.
-    /// До пересчёта виден список заголовков, собранный из общей модели.
+    /// Номера страниц берутся из вёрстки PDF и сохраняются прямо в строках
+    /// поля, поэтому оглавление читается до обновления полей в Word. Редактор
+    /// может пересчитать поле с учётом собственного разбиения по страницам.
     fn contents(&self, out: &mut String, new_page: bool, headings: &[&Heading]) {
         let depth = self.document.project.contents.depth;
         paragraph(
@@ -236,6 +246,10 @@ impl Word<'_> {
         );
         let instruction = format!(r#"TOC \o "1-{depth}" \h \z \u"#);
         let mut start = field_start(&instruction);
+        let tabs = format!(
+            r#"<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="{}"/></w:tabs>"#,
+            twips(self.page_width)
+        );
         for heading in headings {
             let prefix = if heading.target.kind == TargetKind::NumberedHeading {
                 format!("{} ", heading.target.value)
@@ -244,19 +258,18 @@ impl Word<'_> {
             };
             let text = run(&format!("{prefix}{}", heading.title), "");
             let text = hyperlink(&heading.target.bookmark(), &text);
-            paragraph(
-                out,
-                &format!("TOC{}", heading.level),
-                false,
-                None,
-                &format!("{start}{text}"),
-            );
+            let page = self
+                .page_numbers
+                .get(&heading.target.bookmark())
+                .copied()
+                .unwrap_or(1);
+            toc_entry(out, heading.level, &start, &text, page, &tabs);
             start.clear();
         }
         if self.document.has_automatic_bibliography() {
-            let title = run(BIBLIOGRAPHY_TITLE, "");
-            let title = hyperlink("Bibliography", &title);
-            paragraph(out, "TOC1", false, None, &format!("{start}{title}"));
+            let title = hyperlink("Bibliography", &run(BIBLIOGRAPHY_TITLE, ""));
+            let page = self.page_numbers.get("Bibliography").copied().unwrap_or(1);
+            toc_entry(out, 1, &start, &title, page, &tabs);
         }
         paragraph(out, "TocEnd", false, None, FIELD_END);
     }
@@ -767,6 +780,16 @@ fn paragraph(out: &mut String, style: &str, page_break: bool, numbering: Option<
         write_numbering_properties(out, HEADING_NUMBERING_ID, level - 1);
     }
     write!(out, "</w:pPr>{text}</w:p>").unwrap();
+}
+
+/// Записывает строку оглавления с табулятором и сохранённым номером страницы.
+fn toc_entry(out: &mut String, level: u8, start: &str, title: &str, page: usize, tabs: &str) {
+    write!(
+        out,
+        r#"<w:p><w:pPr><w:pStyle w:val="TOC{level}"/>{tabs}</w:pPr>{start}{title}<w:r><w:tab/></w:r>{}</w:p>"#,
+        run(&page.to_string(), "")
+    )
+    .unwrap();
 }
 
 /// Оборачивает математическое дерево в элемент Office Math.
