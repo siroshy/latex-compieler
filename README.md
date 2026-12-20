@@ -191,6 +191,7 @@ styles:
   headings:
     2: { size_pt: 13, bold: true }
 style_files: [styles.yaml]
+code_style: code_style.yaml
 bibliography: references.yaml
 definitions: [definitions.tex]
 files:
@@ -220,6 +221,9 @@ files:
   содержит соответствие имени набору свойств. Именованный стиль наследует `body`.
   Пути в манифесте считаются от каталога `project.yaml`, а пути к рисункам —
   от каталога исходника с командой `\figure`.
+- `code_style` задаёт путь к особому файлу стиля блоков кода: шрифт, размер,
+  интервалы, фон, рамку, нумерацию строк и цвета групп токенов. Поле обязательно,
+  если в документе используется хотя бы один блок `code`.
 
 ### Титульная страница
 
@@ -316,6 +320,7 @@ blocks:
 | Выделение текста | `\textbf{Текст}`, `\emph{Текст}`, `\textit{Текст}` |
 | Формула внутри абзаца | `$x_i = \frac{a}{b}$` |
 | Рисунок с подписью | `\figure{plot.png}{График измерений}{fig:plot}` |
+| Блок кода с подсветкой | `\begin{code}{python}{Подпись}{lst:example} ... \end{code}` |
 | Перенос строки внутри абзаца | `\newline` |
 | Сноска в абзаце | `\footnote{Текст сноски}` |
 | Перекрёстная ссылка и цитата | `\ref{fig:plot}` и `\cite{source1,source2}` |
@@ -356,6 +361,76 @@ B & 15 \\
   \item Второй пункт.
 \end{enumerate}
 ```
+
+### Блоки кода
+
+Блок кода задаётся окружением `code` с языком, подписью и обязательной меткой:
+
+```tex
+\begin{code}{python}{Функция расчёта среднего}{lst:average}
+def average(values: list[float]) -> float:
+    """Вернуть среднее арифметическое."""
+    if not values:  # пустой список, 100% случаев
+        return 0.0
+    return sum(values) / len(values)
+\end{code}
+```
+
+Содержимое блока полностью литерально: символы `%`, `\`, `$`, `#`, пробелы,
+табуляция и пользовательские команды не интерпретируются и не раскрываются.
+Блок получает сквозной номер «Листинг N», подпись выводится над кодом, а на метку
+можно ссылаться командой `\ref{lst:average}`. Переносы длинных строк сохраняют
+номер логической строки только у её первой визуальной строки; в PDF и DOCX
+поддерживаются цвета, начертание, фон, рамка и нумерация строк.
+
+Встроенный токенизатор поддерживает языки и сокращения:
+
+`python`, `javascript` (`js`), `typescript` (`ts`), `rust` (`rs`), `c`, `cpp`
+(`c++`), `java`, `go`, `csharp` (`cs`), `sql`, `bash` (`sh`), `json`, `yaml`,
+`html`, `css`.
+
+Файл стиля кода подключается в `project.yaml` полем `code_style: code_style.yaml`.
+Пример находится в [examples/report/code_style.yaml](examples/report/code_style.yaml):
+
+```yaml
+font: DejaVu Sans Mono
+size_pt: 10
+line_spacing: 1.15
+tab_width: 4
+padding_mm: 2
+background: "#f6f8fa"       # необязательно
+border_color: "#d0d7de"     # необязательно
+border_width_mm: 0.2
+line_numbers:
+  enabled: true             # по умолчанию true
+  color: "#57606a"
+  start: 1
+  format: "{n}"             # должен содержать {n}
+  separator: "  "
+tokens:
+  plain: { color: "#24292f" }
+  keyword: { color: "#cf222e", bold: true }
+  string: { color: "#0a3069" }
+  number: { color: "#0550ae" }
+  comment: { color: "#6e7781", italic: true }
+  function: { color: "#8250df" }
+  class: { color: "#953800", bold: true }
+  type: { color: "#953800" }
+  variable: { color: "#24292f" }
+  constant: { color: "#0550ae" }
+  operator: { color: "#0550ae" }
+  punctuation: { color: "#57606a" }
+  decorator: { color: "#8250df" }
+  preprocessor: { color: "#cf222e" }
+  tag: { color: "#116329" }
+  attribute: { color: "#0550ae" }
+  property: { color: "#0550ae" }
+```
+
+Цвет задаётся в формате `#RRGGBB` или `#RGB`; для группы токенов можно указать
+`color`, `bold` и `italic`. Незаданные группы наследуют стиль `plain`. Раздел
+`tokens` также можно назвать `colors`. Неизвестные поля, неизвестная группа
+токенов, неверный цвет или отсутствие `{n}` в `format` являются ошибкой.
 
 ### Пользовательские команды
 
