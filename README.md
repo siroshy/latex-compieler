@@ -9,182 +9,207 @@
 
 ## Установка и запуск
 
-Нужны Rust с Cargo версии 1.88 или новее, Cairo 1.16 или новее и PangoCairo. На Debian и Ubuntu
-следующая команда устанавливает системные зависимости.
+Готовые сборки для Linux, Windows x64 и macOS публикуются в GitHub Releases. Пакеты
+и установщики устанавливают команду `latex-compiler`; после установки убедитесь, что
+она доступна в `PATH`:
 
 ```bash
-sudo apt install build-essential pkg-config libcairo2-dev libpango1.0-dev fonts-liberation fonts-dejavu-extra
+latex-compiler --version
+latex-compiler --help
 ```
+
+Если вы запускаете компилятор из исходников, установите зависимости и используйте
+`cargo run --` вместо `latex-compiler` — подробности в разделе
+[«Сборка из исходников»](#сборка-из-исходников) в конце документа.
+
+Основные команды:
 
 ```bash
-cargo run -- check examples/report/project.yaml
-cargo run -- build examples/report/project.yaml
-cargo run -- build examples/report/project.yaml --format docx --out-dir build/word
+latex-compiler init
+latex-compiler init --template article
+latex-compiler init --list-templates
+latex-compiler check examples/report/project.yaml
+latex-compiler build examples/report/project.yaml
+latex-compiler build examples/report/project.yaml --format docx --out-dir build/word
 ```
 
-`check` проверяет исходники, стили, рисунки, метки и источники.
-`build` по умолчанию записывает `build/project.pdf` и `build/project.docx`.
-Флаг `--format` принимает `pdf`, `docx` или `both`.
-Если путь к проекту пропущен, команда ищет `project.yaml` в текущей папке.
-Ошибки в исходниках содержат путь к файлу и номер строки начала блока.
-Команда `latex-compiler --version` печатает версию сборщика из `Cargo.toml`.
+- `check` проверяет манифест, исходники, стили, рисунки, метки и источники, но не
+  записывает файлы. При успехе печатает сообщение `Проект «…» проверен.`.
+- `build` по умолчанию записывает `build/project.pdf` и `build/project.docx` в
+  текущий рабочий каталог и печатает путь к каждому созданному файлу.
+- `--format` принимает `pdf`, `docx` или `both` (по умолчанию `both`).
+- `--out-dir ПУТЬ` задаёт каталог результатов вместо `build`. Каталог создаётся
+  автоматически, относительные пути считаются от текущего каталога.
+- Если путь к проекту пропущен, команда ищет `project.yaml` в текущей папке.
+- `--version` (или `-V`) печатает версию сборщика из `Cargo.toml`, а `--help`
+  (или `-h`) — краткую справку по аргументам.
+- Ошибки в исходниках содержат путь к файлу и номер строки начала блока. При ошибке
+  разбора или экспорта ненулевой код возвращает управление, а файлы результатов
+  не записываются.
+- Выходные файлы называются по имени манифеста: для `project.yaml` это
+  `project.pdf` и `project.docx`. Запись идёт через временный файл рядом с целевым
+  и переименование, поэтому прерванная сборка не оставляет частично записанный
+  результат (временные файлы имеют вид `*.tmp`).
 
-## Документация для разработчиков
+Рекомендуемый порядок работы с проектом — сначала `check`, затем `build`. Для
+проверки только структуры без создания файлов достаточно `check`, а для быстрой
+правки стилей или текста удобно собирать один формат через `--format`.
 
-Соберите Rustdoc с описанием внутренних модулей, типов и методов из комментариев
-в исходниках.
+## Шаблоны проектов и `init`
+
+Команда `init` работает подобно `git init`: создаёт стандартный проект в текущем
+каталоге вызова. Без параметров используется универсальный пустой шаблон `project`:
 
 ```bash
-cargo doc --locked --no-deps --document-private-items --open
+cd my-report
+latex-compiler init
+latex-compiler check project.yaml
+latex-compiler build project.yaml
 ```
 
-Начальная страница `target/doc/latex_compiler/index.html` содержит схему сборки
-документа и ссылки на описания этапов, от чтения манифеста до экспорта PDF и DOCX.
-
-## Сборка исполняемого файла
-
-Оба скрипта собирают релиз по `Cargo.lock`, проверяют запуск с `--help` и печатают
-полный путь к исполняемому файлу.
-
-### Linux
-
-После установки зависимостей запустите скрипт из корня репозитория.
+Выбрать другой шаблон можно параметром `--template` (или коротким `-t`). Имя
+шаблона совпадает с идентификатором из списка:
 
 ```bash
-./scripts/build-linux.sh
+latex-compiler init --template report
+latex-compiler init --template coursework
+latex-compiler init --template thesis
+latex-compiler init --template article
 ```
 
-Для Linux x86-64 с GNU libc файл будет в `target/x86_64-unknown-linux-gnu/release/latex-compiler`.
-Этот пример использует его для создания PDF и DOCX.
+Посмотреть все доступные шаблоны с описаниями и путём к каталогу пользовательских
+шаблонов:
 
 ```bash
-./target/x86_64-unknown-linux-gnu/release/latex-compiler build examples/report/project.yaml
+latex-compiler init --list-templates
 ```
 
-### Windows x64
+В комплект входят шаблоны:
 
-Установите [MSYS2](https://www.msys2.org/), обновите пакеты командой `pacman -Syu`
-и откройте терминал **MSYS2 UCRT64**. Установите Rust, GCC, pkg-config, Cairo и Pango
-из этого окружения. [Документация MSYS2 UCRT64](https://www.msys2.org/docs/environments/)
+- `project` — универсальный пустой проект с введением, основной частью и
+  заключением; используется по умолчанию;
+- `report` — краткий доклад с титульной страницей, введением, основной частью и
+  выводами;
+- `coursework` — курсовая работа с титульной страницей, главами, ссылками,
+  формулой и списком источников;
+- `thesis` — дипломная работа с титульной страницей, несколькими главами,
+  пользовательскими командами, таблицей, формулой и библиографией;
+- `article` — научная статья с аннотацией, разделами, ссылками и списком
+  источников.
 
-```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc \
-  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-cairo mingw-w64-ucrt-x86_64-pango
+`init` не перезаписывает существующие файлы: если хотя бы один файл шаблона уже
+есть в текущем каталоге, инициализация отменяется с ошибкой, а созданные ранее
+файлы не остаются частично записанными. Служебный файл `template.yaml` с
+названием и описанием шаблона в создаваемый проект не копируется.
+
+Шаблоны устанавливаются вместе с компилятором в каталог данных пользователя,
+где их можно дополнять своими шаблонами:
+
+- **Linux** — `$XDG_DATA_HOME/latex-compiler/templates` или
+  `~/.local/share/latex-compiler/templates`;
+- **Windows** — `%LOCALAPPDATA%\latex-compiler\templates` (установщик кладёт их
+  туда при установке);
+- **macOS** — `~/Library/Application Support/latex-compiler/templates`.
+
+Если каталог шаблонов пользователя ещё пуст, компилятор при первом обращении
+копирует туда встроенные шаблоны из состава установленного пакета или из
+каталога `templates` исходников. Каталог также можно задать явно переменной
+окружения `LATEX_COMPILER_TEMPLATES_DIR`. Свой шаблон — это отдельный каталог
+внутри этого каталога с файлами проекта; необязательный `template.yaml` в его
+корне содержит поля `title` и `description` для вывода в `init --list-templates`:
+
+```text
+~/.local/share/latex-compiler/templates/
+└── my-report/
+    ├── template.yaml
+    ├── project.yaml
+    └── main.tex
 ```
 
-В PowerShell из корня репозитория выполните скрипт. Если MSYS2 установлен в другой
-каталог, укажите его параметром `-Msys2Root`, например `-Msys2Root 'D:\msys64'`.
+## Как собирается документ
 
-```powershell
-.\scripts\build-windows.ps1
+Сборка проходит через общую модель документа, поэтому PDF и DOCX получают одинаковую
+нумерацию разделов, рисунков, таблиц, формул, листингов, ссылок и библиографии.
+
+1. **Чтение манифеста.** Компилятор открывает `project.yaml` (или путь, переданный
+   аргументом), читает параметры страницы, оглавления, стили, списки файлов и
+   подключённые ресурсы. Пути в манифесте считаются от каталога манифеста. Стили
+   собираются с наследованием от `body`; проверяются имена свойств, значения и
+   объявления стилей в `style_files`.
+2. **Подключение команд и разбор исходников.** Загружаются файлы из `definitions`
+   в указанном порядке. Затем файлы из `files` читаются по порядку: пользовательские
+   команды раскрываются, комментарии, абзацы, заголовки, окружения, списки, таблицы,
+   рисунки, код и формулы разбираются в блоки. Уровень первого обычного заголовка
+   файла сдвигается согласно `level`.
+3. **Построение модели.** Блокам назначаются номера, проверяются метки и
+   перекрёстные ссылки, собирается библиография по первому цитированию. Здесь же
+   проверяются ссылки на рисунки, таблицы и источники. Команда `check`
+   останавливается на этом этапе.
+4. **Экспорт.** Из одной модели формируются выбранные форматы. PDF рассчитывает
+   переносы строк и страниц, рисует страницы через Cairo и Pango и получает
+   оглавление с номерами страниц. DOCX записывает структуру OOXML, редактируемые
+   формулы, таблицы, сноски и поля Word; в оглавлении сохраняются номера страниц
+   из вёрстки PDF.
+5. **Запись результатов.** Все выбранные форматы сначала формируются в памяти.
+   Только если экспорт прошёл без ошибок, создаётся каталог результатов и каждый
+   файл атомарно записывается через временный файл.
+
+## Структура проекта
+
+Проект компилятора — это каталог с манифестом и исходниками. Минимальный проект
+состоит из `project.yaml` и одного или нескольких `.tex`-файлов; остальные файлы
+подключаются по мере необходимости. Типичная структура:
+
+```text
+my-report/
+├── project.yaml          # главный манифест: страница, стили, порядок файлов
+├── title_page.yaml       # необязательно: разметка титульной страницы
+├── styles.yaml           # необязательно: именованные стили
+├── code_style.yaml       # обязательно при наличии блоков code
+├── definitions.tex       # необязательно: пользовательские команды
+├── references.yaml       # необязательно: список источников
+├── chapters/
+│   ├── methods.tex       # исходник главы
+│   └── measurements.tex  # исходник следующей главы
+├── measurements.png      # рисунок рядом с исходником
+└── build/
+    ├── project.pdf       # результат сборки (по умолчанию)
+    └── project.docx
 ```
 
-Результат находится в `target\x86_64-pc-windows-gnu\release\latex-compiler.exe`.
-Для запуска из PowerShell добавьте каталог DLL MSYS2 в `PATH` текущего сеанса.
-Если MSYS2 установлен в другом месте, используйте его путь.
+Назначение файлов:
 
-```powershell
-$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
-.\target\x86_64-pc-windows-gnu\release\latex-compiler.exe build examples/report/project.yaml
-```
+- `project.yaml` — точка входа. Задаёт заголовок, формат и поля страницы,
+  нумерацию страниц, оглавление, порядок сборки `files` и подключения остальных
+  ресурсов.
+- `.tex` — текст документа в упрощённом LaTeX-подобном синтаксисе. Файлы
+  собираются в порядке списка `files`; один файл может содержать несколько
+  разделов. Пустой файл можно оставить в списке как заготовку.
+- `styles.yaml` (имя задаётся в `style_files`) — именованные стили абзацев,
+  например `remark` или стили блоков титульной страницы. Каждый стиль наследует
+  `body`. Можно подключить несколько файлов стилей.
+- `code_style.yaml` (поле `code_style`) — шрифт, размер, отступы, фон, рамка,
+  нумерация строк и цвета токенов для блоков кода. Поле обязательно, если в
+  документе есть хотя бы один блок `code`.
+- `definitions.tex` (поле `definitions`) — объявления `\newcommand`, `\renewcommand`
+  и `\def`. Файлы загружаются в указанном порядке до исходников документа, поэтому
+  команды доступны во всех файлах из `files`.
+- `references.yaml` (поле `bibliography`) — словарь `sources` с ключами и
+  оформленными описаниями источников для `\cite` и `\printbibliography`.
+- `title_page.yaml` (поле `title_page`) — блоки титульной страницы: реквизиты,
+  отступы, линии, строки колонок, подписи и гриф утверждения. Путь можно не
+  указывать или задать `true`/`false` для прежнего простого поведения.
+- Рисунки в PNG и JPEG подключаются командой `\figure{...}`. Путь к рисунку
+  считается от каталога `.tex`-файла, в котором находится команда, а не от
+  `project.yaml`.
+- `build/` — каталог результатов по умолчанию. Его рекомендуется исключить из
+  Git; шаблон `.gitignore` приведён ниже. Другие каталоги `--out-dir` также
+  стоит исключать.
 
-## Версия и выпуск релиза
-
-Версия проекта хранится в файле [`VERSION`](VERSION) в формате `MAJOR.MINOR.PATCH`
-без префикса `v`. Перед сборкой релиза `scripts/deploy.py` автоматически
-синхронизирует это значение с `version` в `Cargo.toml` и `Cargo.lock`.
-После изменения версии в `VERSION` достаточно запустить deploy или закоммитить
-обновлённые файлы манифеста.
-
-Deploy-скрипт собирает пакеты в `dist/<версия>/<платформа>/` и пишет для каждого
-каталога контрольные суммы `SHA256SUMS`:
-
-```bash
-python3 scripts/deploy.py --platform linux
-```
-
-На текущей ОС так собирается один пакет:
-
-- **Linux** — архив `latex-compiler-<версия>-linux-<арх>.tar.gz` и пакет
-  `.deb` (нужны `cargo`, `pkg-config`, `dpkg-deb` и зависимости Cairo/Pango из
-  раздела установки). В `.deb` устанавливается `/usr/bin/latex-compiler`,
-  документация и примеры в `/usr/share/doc/latex-compiler/`.
-- **Windows x64** — portable-архив `.zip` и установщик Inno Setup
-  `latex-compiler-<версия>-windows-x64-setup.exe`. Нужны MSYS2 UCRT64
-  с пакетами из раздела выше, PowerShell и Inno Setup 6 с `ISCC.exe` в `PATH`
-  или в каталоге `INNO_SETUP_HOME`. Скрипт сам собирает exe, рекурсивно копирует
-  необходимые DLL из `ucrt64/bin` и передаёт параметры в
-  [`packaging/windows/latex-compiler.iss`](packaging/windows/latex-compiler.iss).
-  По умолчанию установщик ставит программу только для текущего пользователя
-  без прав администратора: в `%LOCALAPPDATA%\Programs\latex-compiler`, ярлыки
-  в пользовательское меню «Пуск» и каталог в пользовательский `PATH`
-  (`HKCU\Environment`). В диалоге установки или ключами `/ALLUSERS` и
-  `/CURRENTUSER` можно выбрать установку для всех пользователей с повышением
-  прав — тогда используются `Program Files` и системный `PATH`. Установщик
-  показывает лицензию и удаляет запись из `PATH` при деинсталляции. Если MSYS2
-  установлен не в `C:\msys64`, передайте `--msys2-root ПУТЬ` или задайте
-  переменную `MSYS2_ROOT`.
-- **macOS** — `.app`-бандл, архив `.zip` и образ `.dmg` для текущей архитектуры.
-  Нужны Xcode Command Line Tools, `hdiutil` и зависимости
-  `brew install cairo pango pkg-config`. Бандл подписывается ad-hoc подписью;
-  для распространения без предупреждений Gatekeeper потребуется Developer ID
-  и нотаризация.
-
-Чтобы одной командой собрать релиз сразу для Windows, macOS и Linux, отправьте
-изменения в GitHub и запустите:
-
-```bash
-python3 scripts/deploy.py --platform all
-```
-
-Скрипт проверит чистоту ветки и совпадение с `origin`, запустит workflow
-[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) через GitHub CLI
-(`gh`) на нативных runner'ах трёх ОС и скачает готовые пакеты в
-`dist/<версия>/<платформа>/`. Для отдельной платформы на её собственной ОС
-используйте `--platform linux`, `--platform windows` или `--platform macos`.
-Каталог `dist/` исключён из Git.
-
-### Проверка pull request в `main`
-
-Workflow [`.github/workflows/pr-check.yml`](.github/workflows/pr-check.yml)
-запускается при открытии, обновлении или переоткрытии PR в `main` и проверяет
-формальные параметры до слияния:
-
-- `VERSION` содержит корректную semver-версию и совпадает с `Cargo.toml` и
-  `Cargo.lock`;
-- `Cargo.lock` согласован с `Cargo.toml` (`cargo metadata --locked`);
-- тег `v<версия>` ещё не существует, иначе публикация релиза после слияния
-  завершится ошибкой.
-
-### Автоматический релиз при слиянии PR в `main`
-
-Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml)
-запускается при слиянии pull request в `main` (`pull_request: closed`, только
-когда `merged == true`). Он:
-
-1. Проверяет, что `VERSION` совпадает с `Cargo.toml` и `Cargo.lock`, и что тег
-   `v<версия>` ещё не существует. При расхождении или уже существующем теге
-   сборка останавливается до запуска runner'ов.
-2. Собирает пакеты Linux, Windows и macOS через общий workflow
-   [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml).
-3. Публикует GitHub Release с тегом `v<версия>` и прикрепляет к нему пакеты
-   всех платформ и отдельные `SHA256SUMS-<платформа>`.
-
-Workflow должен находиться в ветке по умолчанию `main`, иначе GitHub не увидит
-его при событии слияния PR. Для локальной проверки сборки без публикации
-релиза остаётся ручной `deploy.yml`.
-
-Для подписи артефактов можно заранее задать секреты репозитория; если они не
-заданы, Windows-установщик собирается без Authenticode, а macOS использует
-ad-hoc подпись:
-
-- `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` — PFX-сертификат
-  в base64 и пароль для подписи exe и установщика через `signtool`;
-- `MACOS_CERTIFICATE_BASE64`, `MACOS_CERTIFICATE_PASSWORD`,
-  `MACOS_SIGN_IDENTITY` — сертификат Developer ID Application в base64, пароль
-  и имя identity для `codesign`;
-- `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID`, `MACOS_NOTARY_PASSWORD` —
-  учётные данные для `notarytool` и stapling при нотаризации macOS.
+Порядок сборки определяется только списком `files` в манифесте; имена файлов и
+порядок каталогов сами по себе ничего не задают. Чтобы подключить готовый пример,
+скопируйте каталог `examples/report/` и меняйте его содержимое, сохраняя
+относительные пути.
 
 ## Настройки проекта
 
@@ -569,6 +594,177 @@ Thumbs.db
 Исходники `.tex`, манифест `project.yaml`, файлы стилей, определений и
 библиографии, а также изображения должны оставаться в репозитории.
 
+## Сборка из исходников
+
+Для сборки и запуска из исходников нужны Rust с Cargo версии 1.88 или новее,
+Cairo 1.16 или новее и PangoCairo. На Debian и Ubuntu следующая команда
+устанавливает системные зависимости.
+
+```bash
+sudo apt install build-essential pkg-config libcairo2-dev libpango1.0-dev fonts-liberation fonts-dejavu-extra
+```
+
+Запуск без отдельной сборки:
+
+```bash
+cargo run -- check examples/report/project.yaml
+cargo run -- build examples/report/project.yaml
+cargo run -- build examples/report/project.yaml --format docx --out-dir build/word
+```
+
+### Сборка исполняемого файла
+
+Оба скрипта собирают релиз по `Cargo.lock`, проверяют запуск с `--help` и печатают
+полный путь к исполняемому файлу.
+
+#### Linux
+
+После установки зависимостей запустите скрипт из корня репозитория.
+
+```bash
+./scripts/build-linux.sh
+```
+
+Для Linux x86-64 с GNU libc файл будет в `target/x86_64-unknown-linux-gnu/release/latex-compiler`.
+Этот пример использует его для создания PDF и DOCX.
+
+```bash
+./target/x86_64-unknown-linux-gnu/release/latex-compiler build examples/report/project.yaml
+```
+
+#### Windows x64
+
+Установите [MSYS2](https://www.msys2.org/), обновите пакеты командой `pacman -Syu`
+и откройте терминал **MSYS2 UCRT64**. Установите Rust, GCC, pkg-config, Cairo и Pango
+из этого окружения. [Документация MSYS2 UCRT64](https://www.msys2.org/docs/environments/)
+
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-cairo mingw-w64-ucrt-x86_64-pango
+```
+
+В PowerShell из корня репозитория выполните скрипт. Если MSYS2 установлен в другой
+каталог, укажите его параметром `-Msys2Root`, например `-Msys2Root 'D:\msys64'`.
+
+```powershell
+.\scripts\build-windows.ps1
+```
+
+Результат находится в `target\x86_64-pc-windows-gnu\release\latex-compiler.exe`.
+Для запуска из PowerShell добавьте каталог DLL MSYS2 в `PATH` текущего сеанса.
+Если MSYS2 установлен в другом месте, используйте его путь.
+
+```powershell
+$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+.\target\x86_64-pc-windows-gnu\release\latex-compiler.exe build examples/report/project.yaml
+```
+
+## Версия и выпуск релиза
+
+Версия проекта хранится в файле [`VERSION`](VERSION) в формате `MAJOR.MINOR.PATCH`
+без префикса `v`. Перед сборкой релиза `scripts/deploy.py` автоматически
+синхронизирует это значение с `version` в `Cargo.toml` и `Cargo.lock`.
+После изменения версии в `VERSION` достаточно запустить deploy или закоммитить
+обновлённые файлы манифеста.
+
+Deploy-скрипт собирает пакеты в `dist/<версия>/<платформа>/` и пишет для каждого
+каталога контрольные суммы `SHA256SUMS`:
+
+```bash
+python3 scripts/deploy.py --platform linux
+```
+
+На текущей ОС так собирается один пакет:
+
+- **Linux** — архив `latex-compiler-<версия>-linux-<арх>.tar.gz` и пакет
+  `.deb` (нужны `cargo`, `pkg-config`, `dpkg-deb` и зависимости Cairo/Pango из
+  раздела установки). В `.deb` устанавливается `/usr/bin/latex-compiler`,
+  документация и примеры в `/usr/share/doc/latex-compiler/`, а встроенные
+  шаблоны — в `/usr/share/latex-compiler/templates/`; при первом запуске
+  компилятор копирует их в пользовательский каталог шаблонов. В tar-архиве
+  каталог `templates/` лежит рядом с бинарником.
+- **Windows x64** — portable-архив `.zip` и установщик Inno Setup
+  `latex-compiler-<версия>-windows-x64-setup.exe`. Нужны MSYS2 UCRT64
+  с пакетами из раздела выше, PowerShell и Inno Setup 6 с `ISCC.exe` в `PATH`
+  или в каталоге `INNO_SETUP_HOME`. Скрипт сам собирает exe, рекурсивно копирует
+  необходимые DLL из `ucrt64/bin` и передаёт параметры в
+  [`packaging/windows/latex-compiler.iss`](packaging/windows/latex-compiler.iss).
+  По умолчанию установщик ставит программу только для текущего пользователя
+  без прав администратора: в `%LOCALAPPDATA%\Programs\latex-compiler`, ярлыки
+  в пользовательское меню «Пуск» и каталог в пользовательский `PATH`
+  (`HKCU\Environment`). В диалоге установки или ключами `/ALLUSERS` и
+  `/CURRENTUSER` можно выбрать установку для всех пользователей с повышением
+  прав — тогда используются `Program Files` и системный `PATH`. Установщик
+  показывает лицензию и удаляет запись из `PATH` при деинсталляции. Встроенные
+  шаблоны проектов устанавливаются в `%LOCALAPPDATA%\latex-compiler\templates`
+  и также входят в portable-архив рядом с `latex-compiler.exe`. Если MSYS2
+  установлен не в `C:\msys64`, передайте `--msys2-root ПУТЬ` или задайте
+  переменную `MSYS2_ROOT`.
+- **macOS** — `.app`-бандл, архив `.zip` и образ `.dmg` для текущей архитектуры.
+  Нужны Xcode Command Line Tools, `hdiutil` и зависимости
+  `brew install cairo pango pkg-config`. Встроенные шаблоны находятся в
+  `latex-compiler.app/Contents/Resources/templates` и копируются в
+  пользовательский каталог при первом обращении к `init` или
+  `init --list-templates`. Бандл подписывается ad-hoc подписью; для
+  распространения без предупреждений Gatekeeper потребуется Developer ID
+  и нотаризация.
+
+Чтобы одной командой собрать релиз сразу для Windows, macOS и Linux, отправьте
+изменения в GitHub и запустите:
+
+```bash
+python3 scripts/deploy.py --platform all
+```
+
+Скрипт проверит чистоту ветки и совпадение с `origin`, запустит workflow
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) через GitHub CLI
+(`gh`) на нативных runner'ах трёх ОС и скачает готовые пакеты в
+`dist/<версия>/<платформа>/`. Для отдельной платформы на её собственной ОС
+используйте `--platform linux`, `--platform windows` или `--platform macos`.
+Каталог `dist/` исключён из Git.
+
+### Проверка pull request в `main`
+
+Workflow [`.github/workflows/pr-check.yml`](.github/workflows/pr-check.yml)
+запускается при открытии, обновлении или переоткрытии PR в `main` и проверяет
+формальные параметры до слияния:
+
+- `VERSION` содержит корректную semver-версию и совпадает с `Cargo.toml` и
+  `Cargo.lock`;
+- `Cargo.lock` согласован с `Cargo.toml` (`cargo metadata --locked`);
+- тег `v<версия>` ещё не существует, иначе публикация релиза после слияния
+  завершится ошибкой.
+
+### Автоматический релиз при слиянии PR в `main`
+
+Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml)
+запускается при слиянии pull request в `main` (`pull_request: closed`, только
+когда `merged == true`). Он:
+
+1. Проверяет, что `VERSION` совпадает с `Cargo.toml` и `Cargo.lock`, и что тег
+   `v<версия>` ещё не существует. При расхождении или уже существующем теге
+   сборка останавливается до запуска runner'ов.
+2. Собирает пакеты Linux, Windows и macOS через общий workflow
+   [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml).
+3. Публикует GitHub Release с тегом `v<версия>` и прикрепляет к нему пакеты
+   всех платформ и отдельные `SHA256SUMS-<платформа>`.
+
+Workflow должен находиться в ветке по умолчанию `main`, иначе GitHub не увидит
+его при событии слияния PR. Для локальной проверки сборки без публикации
+релиза остаётся ручной `deploy.yml`.
+
+Для подписи артефактов можно заранее задать секреты репозитория; если они не
+заданы, Windows-установщик собирается без Authenticode, а macOS использует
+ad-hoc подпись:
+
+- `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` — PFX-сертификат
+  в base64 и пароль для подписи exe и установщика через `signtool`;
+- `MACOS_CERTIFICATE_BASE64`, `MACOS_CERTIFICATE_PASSWORD`,
+  `MACOS_SIGN_IDENTITY` — сертификат Developer ID Application в base64, пароль
+  и имя identity для `codesign`;
+- `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID`, `MACOS_NOTARY_PASSWORD` —
+  учётные данные для `notarytool` и stapling при нотаризации macOS.
+
 ## Проверки
 
 ```bash
@@ -577,6 +773,20 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## Документация для разработчиков
+
+Соберите Rustdoc с описанием внутренних модулей, типов и методов из комментариев
+в исходниках.
+
+```bash
+cargo doc --locked --no-deps --document-private-items --open
+```
+
+Начальная страница `target/doc/latex_compiler/index.html` содержит схему сборки
+документа и ссылки на описания этапов, от чтения манифеста до экспорта PDF и DOCX.
+
 Парсер и сборка ссылок находятся в `src/markup.rs`, `src/math.rs` и `src/model.rs`.
 Экспортёры читают общую модель. DOCX хранится в пакете OOXML, PDF формируется
 через Cairo и Pango. Для сборки документов используются библиотеки общего назначения.
+Поиск, установка и копирование шаблонов проектов реализованы в `src/templates.rs`,
+а сами шаблоны находятся в каталоге `templates/` корня репозитория.
