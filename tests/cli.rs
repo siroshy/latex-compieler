@@ -315,6 +315,28 @@ fn rejects_invalid_template_structure_on_install() {
     assert!(!invalid_metadata.status.success());
     assert!(!templates.join("without-name").exists());
 
+    let with_space = root.join("with-space");
+    fs::create_dir(&with_space).unwrap();
+    fs::write(
+        with_space.join("template.yaml"),
+        "name: my template\ntitle: С пробелом\n",
+    )
+    .unwrap();
+    fs::write(
+        with_space.join("project.yaml"),
+        "title: Проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(with_space.join("main.tex"), "Текст.\n").unwrap();
+    let invalid_name = Command::new(binary)
+        .current_dir(&with_space)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!invalid_name.status.success());
+    assert!(!templates.join("my template").exists());
+
     let broken = root.join("broken-template");
     fs::create_dir(&broken).unwrap();
     fs::write(
