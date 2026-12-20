@@ -1,0 +1,23 @@
+enabled: true
+blocks:
+  - style: title_org
+    text: |
+      МИНОБРНАУКИ РОССИИ
+      «Государственный университет»
+  - spacer_mm: 20
+  - style: title_theme
+    text: |
+      КУРСОВАЯ РАБОТА
+      по дисциплине «Название дисциплины»
+      Тема: Название темы
+  - spacer_mm: 26
+  - style: title_author
+    text: |
+      Выполнил: И. И. Иванов
+      Группа: ____
+      Проверил: П. П. Петров
+  - spacer_mm: 36
+  - style: title_city
+    text: |
+      Москва
+      2026

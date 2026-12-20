@@ -1,0 +1,35 @@
+title: Дипломная работа
+title_page: title_page.yaml
+page:
+  format: a4
+  margins_mm:
+    top: 20
+    right: 15
+    bottom: 20
+    left: 30
+  number_pages: true
+  chapters_on_new_page: true
+contents:
+  enabled: true
+  depth: 3
+styles:
+  math_font: DejaVu Math TeX Gyre
+  body:
+    font: Liberation Serif
+    size_pt: 14
+    line_spacing: 1.5
+  headings:
+    2:
+      size_pt: 14
+  table:
+    size_pt: 12
+style_files:
+  - styles.yaml
+definitions:
+  - definitions.tex
+bibliography: references.yaml
+files:
+  - path: chapters/introduction.tex
+  - path: chapters/chapter1.tex
+  - path: chapters/chapter2.tex
+  - path: chapters/conclusion.tex

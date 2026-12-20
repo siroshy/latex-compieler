@@ -1,0 +1,21 @@
+title: Название работы
+page:
+  format: a4
+  margins_mm:
+    top: 20
+    right: 15
+    bottom: 20
+    left: 30
+  number_pages: true
+  chapters_on_new_page: true
+contents:
+  enabled: true
+  depth: 3
+styles:
+  math_font: DejaVu Math TeX Gyre
+  body:
+    font: Liberation Serif
+    size_pt: 14
+    line_spacing: 1.5
+files:
+  - path: main.tex

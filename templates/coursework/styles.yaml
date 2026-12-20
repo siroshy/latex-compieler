@@ -1,0 +1,22 @@
+title_org:
+  line_spacing: 1
+  first_line_mm: 0
+  align: center
+title_theme:
+  line_spacing: 1
+  first_line_mm: 0
+  align: center
+  bold: true
+title_author:
+  size_pt: 13
+  line_spacing: 1
+  first_line_mm: 0
+  align: right
+title_city:
+  line_spacing: 1
+  first_line_mm: 0
+  align: center
+remark:
+  italic: true
+  first_line_mm: 0
+  before_pt: 6

@@ -9,6 +9,7 @@
 //!
 //! Команда `check` останавливается после сборки модели. Команда `build`
 //! формирует выбранные файлы и записывает их в каталог результатов.
+//! Команда `init` создаёт стандартный проект в текущем каталоге по шаблону.
 
 mod code;
 mod config;
@@ -17,6 +18,7 @@ mod markup;
 mod math;
 mod model;
 mod pdf;
+mod templates;
 mod title_page;
 
 use std::io::Write;
@@ -45,10 +47,12 @@ fn run() -> Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]\n  latex-compiler --version"
+                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]\n  latex-compiler init [--template ШАБЛОН]\n  latex-compiler init --list-templates\n  latex-compiler --version"
             );
             return Ok(());
         }
+        Some("init") => return run_init(args),
+        Some("templates" | "list-templates") => return print_templates(),
         Some("check") => false,
         Some("build") => true,
         _ => return Err(format!("неизвестная команда {:?}", command).into()),
@@ -104,6 +108,84 @@ fn run() -> Result<()> {
     } else {
         println!("Проект «{}» проверен.", document.project.title);
     }
+    Ok(())
+}
+
+/// Выполняет команду `init`: инициализирует проект в текущем каталоге.
+///
+/// Без `--template` используется универсальный шаблон по умолчанию.
+/// `--list-templates` выводит доступные шаблоны, включая пользовательские.
+fn run_init(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let mut template = None;
+    let mut list = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--list-templates" | "--list" | "-l") => list = true,
+            Some("--help" | "-h") => {
+                println!(
+                    "Использование:\n  latex-compiler init [--template ШАБЛОН]\n  latex-compiler init --list-templates"
+                );
+                return Ok(());
+            }
+            Some("--template" | "-t") => {
+                let value = args
+                    .next()
+                    .ok_or("после --template ожидается имя шаблона")?;
+                template = Some(
+                    value
+                        .into_string()
+                        .map_err(|_| "имя шаблона должно быть в кодировке UTF-8")?,
+                );
+            }
+            Some(value) if let Some(name) = value.strip_prefix("--template=") => {
+                if name.is_empty() {
+                    return Err("после --template= ожидается имя шаблона".into());
+                }
+                template = Some(name.to_owned());
+            }
+            Some(value) if value.starts_with('-') => {
+                return Err(format!("неизвестный параметр {value:?}").into());
+            }
+            _ => return Err("лишний аргумент командной строки".into()),
+        }
+    }
+    if list {
+        return print_templates();
+    }
+    let target = std::env::current_dir()
+        .map_err(|error| format!("не удалось определить текущий каталог: {error}"))?;
+    let template = templates::initialize(&target, template.as_deref())?;
+    println!(
+        "Инициализирован проект из шаблона «{}» ({}).",
+        template.id, template.title
+    );
+    println!("Каталог проекта: {}", target.display());
+    Ok(())
+}
+
+/// Печатает доступные шаблоны проектов и путь к пользовательскому каталогу.
+fn print_templates() -> Result<()> {
+    let templates = templates::list_templates()?;
+    if templates.is_empty() {
+        println!("Шаблоны проектов не найдены.");
+        return Ok(());
+    }
+    println!("Доступные шаблоны проектов:");
+    for template in &templates {
+        let default = if template.is_default() {
+            " (по умолчанию)"
+        } else {
+            ""
+        };
+        println!("  {}{} — {}", template.id, default, template.title);
+        if !template.description.is_empty() {
+            println!("      {}", template.description);
+        }
+    }
+    println!(
+        "\nКаталог шаблонов пользователя: {}",
+        templates::user_templates_dir()?.display()
+    );
     Ok(())
 }
 

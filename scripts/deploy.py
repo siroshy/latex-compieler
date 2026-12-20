@@ -328,6 +328,19 @@ def copy_docs(destination: Path) -> None:
         )
 
 
+def copy_templates(destination: Path) -> None:
+    """Копирует встроенные шаблоны проектов в каталог пакета."""
+    source = ROOT / "templates"
+    if not source.is_dir():
+        raise DeployError("В корне репозитория отсутствует каталог templates")
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        source,
+        destination / "templates",
+        ignore=shutil.ignore_patterns("*.tmp", "*.tmp.*", "__pycache__"),
+    )
+
+
 def reset_output(out_dir: Path) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -403,6 +416,7 @@ def build_linux(version: str) -> Path:
         shutil.copy2(binary, archive_root / APP_NAME)
         (archive_root / APP_NAME).chmod(0o755)
         copy_docs(archive_root)
+        copy_templates(archive_root)
         archive_path = out_dir / f"{root_name}.tar.gz"
         with tarfile.open(archive_path, "w:gz") as archive:
             add_to_tar(archive, archive_root, root_name)
@@ -416,6 +430,7 @@ def build_linux(version: str) -> Path:
         (binary_dir / APP_NAME).chmod(0o755)
         doc_dir = package_root / "usr" / "share" / "doc" / APP_NAME
         copy_docs(doc_dir)
+        copy_templates(package_root / "usr" / "share" / APP_NAME)
         control_dir = package_root / "DEBIAN"
         control_dir.mkdir()
         installed_size = sum(
@@ -671,6 +686,7 @@ def build_windows(version: str, msys2_root: Path) -> Path:
         dlls = collect_windows_dlls(binary, stage, msys2_root)
         log(f"Скопировано DLL зависимостей: {len(dlls)}")
         copy_docs(stage)
+        copy_templates(stage)
         portable_root_name = f"{APP_NAME}-{version}-windows-x64"
         portable_zip = out_dir / f"{portable_root_name}.zip"
         build_zip(portable_zip, portable_root_name, stage)
@@ -761,6 +777,7 @@ def build_macos(version: str) -> Path:
     shutil.copy2(binary, macos_dir / APP_NAME)
     (macos_dir / APP_NAME).chmod(0o755)
     copy_docs(resources)
+    copy_templates(resources)
     plist = {
         "CFBundleName": APP_NAME,
         "CFBundleDisplayName": APP_NAME,

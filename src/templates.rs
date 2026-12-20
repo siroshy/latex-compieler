@@ -1,0 +1,384 @@
+//! Поиск, установка и применение шаблонов проектов.
+//!
+//! Пользовательские шаблоны хранятся в каталоге данных пользователя. При
+//! первом обращении встроенные шаблоны копируются туда из каталога рядом с
+//! исполняемым файлом или из исходников, чтобы пользователь мог добавлять
+//! собственные шаблоны в то же место. Шаблон — это каталог с файлами проекта
+//! и необязательным `template.yaml` с названием и описанием.
+
+use crate::Result;
+use crate::config::read_yaml;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Идентификатор шаблона, который используется командой `init` без параметров.
+pub const DEFAULT_TEMPLATE: &str = "project";
+
+/// Переменная окружения для явного указания каталога шаблонов.
+pub const TEMPLATES_DIR_ENV: &str = "LATEX_COMPILER_TEMPLATES_DIR";
+
+/// Метаданные шаблона из необязательного файла `template.yaml`.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TemplateMetadata {
+    title: String,
+    description: String,
+}
+
+/// Описание доступного шаблона проекта.
+#[derive(Clone)]
+pub struct TemplateInfo {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub path: PathBuf,
+}
+
+impl TemplateInfo {
+    /// Проверяет, является ли шаблон используемым по умолчанию.
+    pub fn is_default(&self) -> bool {
+        self.id == DEFAULT_TEMPLATE
+    }
+}
+
+/// Возвращает каталог шаблонов пользователя.
+///
+/// Переменная [`TEMPLATES_DIR_ENV`] переопределяет расположение целиком.
+/// В остальных случаях используется каталог данных текущего пользователя:
+/// `%LOCALAPPDATA%\latex-compiler\templates` в Windows,
+/// `~/Library/Application Support/latex-compiler/templates` в macOS и
+/// `$XDG_DATA_HOME/latex-compiler/templates` или
+/// `~/.local/share/latex-compiler/templates` в Linux и других Unix-системах.
+pub fn user_templates_dir() -> Result<PathBuf> {
+    if let Some(value) = env::var_os(TEMPLATES_DIR_ENV)
+        && !value.is_empty()
+    {
+        return Ok(PathBuf::from(value));
+    }
+    if cfg!(target_os = "windows") {
+        let base = env::var_os("LOCALAPPDATA")
+            .or_else(|| {
+                env::var_os("USERPROFILE").map(|home| {
+                    let mut path = PathBuf::from(home);
+                    path.push("AppData");
+                    path.push("Local");
+                    path.into_os_string()
+                })
+            })
+            .ok_or("не удалось определить каталог данных пользователя LOCALAPPDATA")?;
+        return Ok(PathBuf::from(base).join("latex-compiler").join("templates"));
+    }
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or("не удалось определить домашний каталог пользователя HOME")?;
+    let home = PathBuf::from(home);
+    if cfg!(target_os = "macos") {
+        return Ok(home
+            .join("Library")
+            .join("Application Support")
+            .join("latex-compiler")
+            .join("templates"));
+    }
+    if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(data_home)
+            .join("latex-compiler")
+            .join("templates"));
+    }
+    Ok(home
+        .join(".local")
+        .join("share")
+        .join("latex-compiler")
+        .join("templates"))
+}
+
+/// Каталоги со встроенными шаблонами в порядке поиска.
+fn bundled_template_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(executable) = env::current_exe()
+        && let Some(binary_dir) = executable.parent()
+    {
+        if cfg!(target_os = "macos") {
+            dirs.push(binary_dir.join("..").join("Resources").join("templates"));
+        } else if cfg!(unix) {
+            dirs.push(
+                binary_dir
+                    .join("..")
+                    .join("share")
+                    .join("latex-compiler")
+                    .join("templates"),
+            );
+        }
+        dirs.push(binary_dir.join("templates"));
+    }
+    // Запуск через `cargo run` и тесты должны находить шаблоны исходного дерева.
+    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("templates"));
+    dirs
+}
+
+/// Копирует недостающие встроенные шаблоны в каталог пользователя.
+///
+/// Существующие каталоги шаблонов не перезаписываются, поэтому пользователь
+/// может изменять встроенные шаблоны и добавлять свои. Ошибка копирования не
+/// прерывает поиск: команды смогут использовать шаблоны из встроенного каталога.
+fn seed_user_templates(user_root: &Path) -> Result<()> {
+    for source_root in bundled_template_dirs() {
+        if !source_root.is_dir() {
+            continue;
+        }
+        // Каталог шаблонов может уже совпадать с исходным, например при
+        // явном указании пути к templates репозитория.
+        if source_root
+            .canonicalize()
+            .ok()
+            .zip(user_root.canonicalize().ok())
+            .is_some_and(|(source, user)| source == user)
+        {
+            continue;
+        }
+        let mut entries = fs::read_dir(&source_root)
+            .map_err(|error| format!("{}: {error}", source_root.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| format!("{}: {error}", source_root.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+            if !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let destination = user_root.join(&name);
+            if destination.exists() {
+                continue;
+            }
+            copy_tree(&entry.path(), &destination)?;
+        }
+    }
+    Ok(())
+}
+
+/// Рекурсивно копирует каталог шаблона.
+fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("{}: {error}", destination.display()))?;
+    let mut entries = fs::read_dir(source)
+        .map_err(|error| format!("{}: {error}", source.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", source_path.display()))?;
+        if file_type.is_dir() {
+            copy_tree(&source_path, &destination_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &destination_path)
+                .map_err(|error| format!("{}: {error}", destination_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Читает необязательные метаданные шаблона и проверяет идентификатор.
+fn load_template_info(id: String, path: PathBuf) -> Result<TemplateInfo> {
+    let metadata_path = path.join("template.yaml");
+    let metadata: TemplateMetadata = if metadata_path.is_file() {
+        read_yaml(&metadata_path)?
+    } else {
+        TemplateMetadata::default()
+    };
+    let title = if metadata.title.trim().is_empty() {
+        id.clone()
+    } else {
+        metadata.title.trim().to_owned()
+    };
+    Ok(TemplateInfo {
+        id,
+        title,
+        description: metadata.description.trim().to_owned(),
+        path,
+    })
+}
+
+/// Возвращает объединённый список шаблонов пользователя и встроенных шаблонов.
+///
+/// Шаблон из каталога пользователя имеет приоритет при совпадении идентификатора.
+/// Шаблоны по умолчанию идут первыми, остальные сортируются по идентификатору.
+pub fn list_templates() -> Result<Vec<TemplateInfo>> {
+    let user_root = user_templates_dir()?;
+    let _ = seed_user_templates(&user_root);
+
+    let mut roots = vec![user_root];
+    roots.extend(bundled_template_dirs());
+    let mut templates = BTreeMap::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut entries = fs::read_dir(&root)
+            .map_err(|error| format!("{}: {error}", root.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| format!("{}: {error}", root.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+            if !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else {
+                continue;
+            };
+            if id.starts_with('.') || templates.contains_key(id) {
+                continue;
+            }
+            let info = load_template_info(id.to_owned(), entry.path())?;
+            templates.insert(id.to_owned(), info);
+        }
+    }
+
+    let mut result = templates.into_values().collect::<Vec<_>>();
+    result
+        .sort_by(|left, right| (left.is_default(), &left.id).cmp(&(right.is_default(), &right.id)));
+    Ok(result)
+}
+
+/// Собирает относительные пути файлов шаблона, исключая его метаданные.
+fn collect_template_files(
+    current: &Path,
+    relative: &mut PathBuf,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut entries = fs::read_dir(current)
+        .map_err(|error| format!("{}: {error}", current.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| format!("{}: {error}", current.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+        if relative.as_os_str().is_empty() && name == "template.yaml" {
+            continue;
+        }
+        relative.push(&name);
+        if file_type.is_dir() {
+            collect_template_files(&entry.path(), relative, files)?;
+        } else if file_type.is_file() {
+            files.push(relative.clone());
+        }
+        relative.pop();
+    }
+    Ok(())
+}
+
+/// Создаёт файлы шаблона в каталоге `target`.
+///
+/// Сначала проверяются конфликты со всеми целевыми файлами, чтобы ошибка не
+/// оставляла частично инициализированный проект. Существующие файлы не
+/// перезаписываются. При ошибке копирования созданные файлы удаляются.
+pub fn initialize(target: &Path, template_id: Option<&str>) -> Result<TemplateInfo> {
+    let templates = list_templates()?;
+    let id = template_id.unwrap_or(DEFAULT_TEMPLATE);
+    let template = templates
+        .into_iter()
+        .find(|template| template.id == id)
+        .ok_or_else(|| format!("неизвестный шаблон {id:?}; список доступных шаблонов выводит `init --list-templates`"))?;
+    if !target.is_dir() {
+        return Err(format!("{}: каталог инициализации не найден", target.display()).into());
+    }
+
+    let mut files = Vec::new();
+    collect_template_files(&template.path, &mut PathBuf::new(), &mut files)?;
+    for relative in &files {
+        let destination = target.join(relative);
+        if destination.exists() {
+            return Err(format!(
+                "{}: файл уже существует, инициализация отменена",
+                destination.display()
+            )
+            .into());
+        }
+        let mut parent = destination.parent();
+        while let Some(path) = parent {
+            if path == target {
+                break;
+            }
+            if path.exists() && !path.is_dir() {
+                return Err(format!(
+                    "{}: путь существует и не является каталогом, инициализация отменена",
+                    path.display()
+                )
+                .into());
+            }
+            parent = path.parent();
+        }
+    }
+
+    let mut created_files = Vec::new();
+    let mut created_dirs = Vec::new();
+    let copy_result = (|| -> Result<()> {
+        for relative in &files {
+            let destination = target.join(relative);
+            if let Some(parent) = destination.parent() {
+                create_dirs_tracking(target, parent, &mut created_dirs)?;
+            }
+            fs::copy(template.path.join(relative), &destination).map_err(|error| {
+                format!(
+                    "{}: не удалось скопировать файл шаблона: {error}",
+                    destination.display()
+                )
+            })?;
+            created_files.push(destination);
+        }
+        Ok(())
+    })();
+    if let Err(error) = copy_result {
+        for path in created_files.iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        for path in created_dirs.iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
+        return Err(error);
+    }
+    Ok(template)
+}
+
+/// Создаёт отсутствующие каталоги по пути и запоминает их для отката.
+fn create_dirs_tracking(
+    root: &Path,
+    directory: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if directory == root || directory.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut current = directory;
+    while current != root && !current.exists() {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    for path in missing.into_iter().rev() {
+        fs::create_dir(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        created_dirs.push(path);
+    }
+    Ok(())
+}
