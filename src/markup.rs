@@ -70,6 +70,12 @@ pub enum SourceBlock {
         caption: Vec<Inline>,
         label: String,
     },
+    Code {
+        language: String,
+        code: String,
+        caption: Vec<Inline>,
+        label: String,
+    },
     List(List),
     Bibliography,
     PageBreak,
@@ -165,6 +171,7 @@ impl Parser<'_> {
                 match group(&mut tail)? {
                     "equation" => self.equation(tail)?,
                     "table" => self.table(tail)?,
+                    "code" => self.code(tail)?,
                     "itemize" => SourceBlock::List(self.list(ListKind::Itemize, tail)?),
                     "enumerate" => SourceBlock::List(self.list(ListKind::Enumerate, tail)?),
                     name => return Err(format!("неизвестное окружение {name:?}").into()),
@@ -239,6 +246,41 @@ impl Parser<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Читает блок кода между открывающей и закрывающей строками окружения.
+    ///
+    /// Содержимое сохраняется дословно: пробелы, табуляция и символы
+    /// разметки внутри кода не интерпретируются. Открывающая строка задаёт
+    /// язык, подпись и обязательную метку, как у таблицы.
+    fn code(&mut self, mut tail: &str) -> Result<SourceBlock> {
+        let language = group(&mut tail)?.trim().to_owned();
+        if language.is_empty() {
+            return Err("у блока кода не указан язык".into());
+        }
+        if language.chars().any(char::is_control) {
+            return Err("язык блока кода содержит управляющие символы".into());
+        }
+        let caption = parse_inline(group(&mut tail)?, false, 0)?;
+        let label = key(group(&mut tail)?)?.to_owned();
+        require_empty(tail)?;
+        let mut code_lines = Vec::new();
+        for line in &self.lines[self.current..] {
+            self.current += 1;
+            if line.text.trim() == r"\end{code}" {
+                if code_lines.is_empty() {
+                    return Err("у блока кода нет текста".into());
+                }
+                return Ok(SourceBlock::Code {
+                    language,
+                    code: code_lines.join("\n"),
+                    caption,
+                    label,
+                });
+            }
+            code_lines.push(line.text.clone());
+        }
+        Err("не закрыто окружение code".into())
     }
 
     /// Собирает выражение из остатка открывающей строки и последующих строк.

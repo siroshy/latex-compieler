@@ -8,6 +8,7 @@
 mod bibliography;
 
 use crate::Result;
+use crate::code::Token;
 use crate::config::{Project, ResolvedStyles};
 use crate::markup::{self, Cell, Inline, List, SourceBlock};
 use crate::math::Math;
@@ -60,6 +61,11 @@ pub enum BlockKind {
         caption: Vec<Inline>,
         target: Target,
     },
+    Code {
+        tokens: Vec<Vec<Token>>,
+        caption: Vec<Inline>,
+        target: Target,
+    },
     List(List),
     Bibliography,
     PageBreak,
@@ -83,6 +89,7 @@ pub enum TargetKind {
     Equation,
     Figure,
     Table,
+    Listing,
 }
 
 /// Цель ссылки с уникальным идентификатором и отображаемым значением.
@@ -242,6 +249,7 @@ struct Assembly {
     equations: usize,
     figures: usize,
     tables: usize,
+    listings: usize,
     next_id: usize,
 }
 
@@ -347,6 +355,25 @@ impl Assembly {
                     target,
                 }
             }
+            SourceBlock::Code {
+                language,
+                code,
+                caption,
+                label,
+            } => {
+                let Some(code_style) = &styles.code else {
+                    return Err("для блока code укажите code_style в project.yaml".into());
+                };
+                let tokens = crate::code::tokenize(&language, &code, code_style.tab_width)?;
+                self.listings += 1;
+                let target =
+                    self.target(TargetKind::Listing, self.listings.to_string(), Some(label))?;
+                BlockKind::Code {
+                    tokens,
+                    caption,
+                    target,
+                }
+            }
             SourceBlock::List(list) => BlockKind::List(list),
             SourceBlock::Bibliography => BlockKind::Bibliography,
             SourceBlock::PageBreak => BlockKind::PageBreak,
@@ -415,6 +442,7 @@ impl Validation<'_> {
                     self.inlines(cell)?;
                 }
             }
+            BlockKind::Code { caption, .. } => self.inlines(caption)?,
             BlockKind::Bibliography => {
                 if self.sources.is_none() {
                     return Err(

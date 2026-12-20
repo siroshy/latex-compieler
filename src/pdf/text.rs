@@ -6,6 +6,7 @@
 //! вместе с формулами, областями ссылок и абзацами сносок.
 
 use crate::Result;
+use crate::code::Color;
 use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
 use crate::math::Math;
@@ -65,6 +66,34 @@ impl Text<'_> {
         let start = self.index();
         self.push(text);
         self.links.push((start..self.index(), destination));
+    }
+
+    /// Дописывает фрагмент с цветом и начертанием из стиля кода.
+    pub fn styled(&mut self, text: &str, color: Color, bold: bool, italic: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.index();
+        self.push(text);
+        let red = u16::from(color.red) * 257;
+        let green = u16::from(color.green) * 257;
+        let blue = u16::from(color.blue) * 257;
+        self.attribute(
+            pango::AttrColor::new_foreground(red, green, blue).into(),
+            start,
+        );
+        if bold {
+            self.attribute(
+                pango::AttrInt::new_weight(pango::Weight::Bold).into(),
+                start,
+            );
+        }
+        if italic {
+            self.attribute(
+                pango::AttrInt::new_style(pango::Style::Italic).into(),
+                start,
+            );
+        }
     }
 
     /// Возвращает байтовую позицию конца накопленного текста.
@@ -534,6 +563,7 @@ impl Line {
     pub fn draw(&self, cr: &Context, left: f64, top: f64) -> Result<()> {
         let x = left + self.offset;
         let baseline = top + self.baseline;
+        cr.set_source_rgb(0.0, 0.0, 0.0);
         cr.move_to(x, baseline);
         functions::show_layout_line(cr, &self.item);
         for (offset, formula) in &self.formulas {

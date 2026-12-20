@@ -9,6 +9,7 @@ mod lists;
 
 use self::lists::ListNumbering;
 use crate::Result;
+use crate::code::{Color, Token};
 use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
 use crate::math::Math;
@@ -180,6 +181,16 @@ impl Word<'_> {
                     self.table(&mut out, rows);
                     new_page = false;
                 }
+                BlockKind::Code {
+                    tokens,
+                    caption,
+                    target,
+                } => {
+                    let caption = self.caption("Листинг", caption, target);
+                    paragraph(&mut out, "TableCaption", new_page, None, &caption);
+                    self.code(&mut out, tokens)?;
+                    new_page = false;
+                }
             }
         }
         if doc.has_automatic_bibliography() {
@@ -273,6 +284,100 @@ impl Word<'_> {
             toc_entry(out, 1, &start, &title, page, &tabs);
         }
         paragraph(out, "TocEnd", false, None, FIELD_END);
+    }
+
+    /// Выводит блок кода таблицей из колонки номеров и колонки токенов.
+    ///
+    /// Каждая логическая строка становится отдельным рядом, поэтому перенос
+    /// длинной строки в Word не дублирует её номер. Цвета, начертание, фон,
+    /// рамка и отступы берутся из `code_style.yaml`.
+    fn code(&self, out: &mut String, tokens: &[Vec<Token>]) -> Result<()> {
+        let Some(style) = self.document.styles.code.as_ref() else {
+            return Err("для блока code укажите code_style в project.yaml".into());
+        };
+        let total_width = twips(self.page_width);
+        let padding = mm_twips(style.padding_mm);
+        let numbers = if style.line_numbers.enabled {
+            (0..tokens.len())
+                .map(|index| style.line_numbers.label(index))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let number_width = if style.line_numbers.enabled {
+            let max_chars = numbers
+                .iter()
+                .map(|value| value.chars().count())
+                .max()
+                .unwrap_or(0) as f64;
+            twips(style.size_pt * 0.62 * max_chars) + 2 * padding
+        } else {
+            0
+        };
+        let code_width = total_width - number_width;
+        if code_width < twips(style.size_pt * 2.0) {
+            return Err("слишком мало места для текста блока кода".into());
+        }
+        let shading = style
+            .background
+            .map(|color| {
+                format!(
+                    r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#,
+                    color.hex()
+                )
+            })
+            .unwrap_or_default();
+        let borders = if let Some(color) =
+            style.border_color.filter(|_| style.border_width_mm > 0.0)
+        {
+            let size = border_size(style.border_width_mm);
+            let color = color.hex();
+            format!(
+                r#"<w:tblBorders><w:top w:val="single" w:sz="{size}" w:space="0" w:color="{color}"/><w:left w:val="single" w:sz="{size}" w:space="0" w:color="{color}"/><w:bottom w:val="single" w:sz="{size}" w:space="0" w:color="{color}"/><w:right w:val="single" w:sz="{size}" w:space="0" w:color="{color}"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders>"#
+            )
+        } else {
+            r#"<w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders>"#.to_owned()
+        };
+        write!(
+            out,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="{total_width}" w:type="dxa"/><w:jc w:val="left"/>{borders}<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>"#
+        )
+        .unwrap();
+        if style.line_numbers.enabled {
+            write!(out, r#"<w:gridCol w:w="{number_width}"/>"#).unwrap();
+        }
+        write!(out, r#"<w:gridCol w:w="{code_width}"/>"#).unwrap();
+        out.push_str("</w:tblGrid>");
+        for (index, line) in tokens.iter().enumerate() {
+            out.push_str("<w:tr><w:trPr><w:cantSplit/></w:trPr>");
+            if style.line_numbers.enabled {
+                write!(
+                    out,
+                    r#"<w:tc><w:tcPr><w:tcW w:w="{number_width}" w:type="dxa"/>{shading}<w:tcMar><w:left w:w="{padding}" w:type="dxa"/><w:right w:w="{padding}" w:type="dxa"/></w:tcMar><w:vAlign w:val="top"/></w:tcPr>"#
+                )
+                .unwrap();
+                let line_number = &numbers[index];
+                let formatting = token_format(style.line_numbers.color, false, false);
+                code_paragraph(out, &run(line_number, &formatting));
+                out.push_str("</w:tc>");
+            }
+            write!(
+                out,
+                r#"<w:tc><w:tcPr><w:tcW w:w="{code_width}" w:type="dxa"/>{shading}<w:tcMar><w:left w:w="{padding}" w:type="dxa"/><w:right w:w="{padding}" w:type="dxa"/></w:tcMar><w:vAlign w:val="top"/></w:tcPr>"#
+            )
+            .unwrap();
+            let mut runs = String::new();
+            for token in line {
+                let token_style = style.token_style(token.kind);
+                let formatting =
+                    token_format(token_style.color, token_style.bold, token_style.italic);
+                runs.push_str(&run(&token.text, &formatting));
+            }
+            code_paragraph(out, &runs);
+            out.push_str("</w:tc></w:tr>");
+        }
+        out.push_str("</w:tbl>");
+        Ok(())
     }
 
     /// Выводит редактируемую таблицу с равными столбцами и повторяемым первым рядом.
@@ -875,6 +980,20 @@ fn styles(doc: &Document) -> String {
     );
     style(&mut out, "FootnoteText", &s.footnote, "", false);
     style(&mut out, "Bibliography", &s.bibliography, "", false);
+    if let Some(code) = &s.code {
+        let code_style = Style {
+            font: code.font.clone(),
+            size_pt: code.size_pt,
+            line_spacing: code.line_spacing,
+            first_line_mm: 0.0,
+            before_pt: 0.0,
+            after_pt: 0.0,
+            bold: false,
+            italic: false,
+            align: Align::Left,
+        };
+        style(&mut out, "Code", &code_style, "", false);
+    }
     let figure = Style {
         align: Align::Center,
         first_line_mm: 0.0,
@@ -1146,6 +1265,27 @@ fn xml(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+/// Формирует параметры текстового фрагмента для токена кода.
+fn token_format(color: Color, bold: bool, italic: bool) -> String {
+    let mut formatting = format!(r#"<w:color w:val="{}"/>"#, color.hex());
+    if bold {
+        formatting.push_str("<w:b/>");
+    }
+    if italic {
+        formatting.push_str("<w:i/>");
+    }
+    formatting
+}
+
+/// Записывает абзац кода в ячейку таблицы без дополнительных интервалов.
+fn code_paragraph(out: &mut String, runs: &str) {
+    write!(
+        out,
+        r#"<w:p><w:pPr><w:pStyle w:val="Code"/><w:spacing w:before="0" w:after="0"/></w:pPr>{runs}</w:p>"#
+    )
+    .unwrap();
 }
 
 /// Переводит миллиметры в двадцатые доли пункта для WordprocessingML.

@@ -6,7 +6,7 @@
 
 mod syntax;
 
-use super::{command_name, control, without_comment};
+use super::{command_name, control, group, without_comment};
 use crate::{Result, read_text};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::Path;
@@ -48,6 +48,8 @@ impl Definitions {
     /// Объявление или аргумент вызова могут занять несколько физических строк.
     /// Номера вычисляются по поглощённым переносам в исходнике, поэтому длина
     /// подстановки и пропуск строки с объявлением не сдвигают диагностику.
+    /// Содержимое окружения `code` передаётся без удаления комментариев и
+    /// раскрытия пользовательских команд.
     fn prepare(&mut self, path: &Path, definitions_only: bool) -> Result<Vec<SourceLine>> {
         let source = read_text(path)?;
         if source
@@ -58,15 +60,74 @@ impl Definitions {
                 format!("{}: исходник содержит управляющие символы", path.display()).into(),
             );
         }
-        let source = source
-            .trim_start_matches('\u{feff}')
+        let source = source.trim_start_matches('\u{feff}');
+        if definitions_only {
+            let stripped = source
+                .lines()
+                .map(without_comment)
+                .collect::<Vec<_>>()
+                .join("\n");
+            return self.process_chunk(&stripped, path, 1, true);
+        }
+        let raw_lines = source.lines().collect::<Vec<_>>();
+        let mut result = Vec::new();
+        let mut start = 0usize;
+        let mut line_number = 1usize;
+        while start < raw_lines.len() {
+            let Some(relative) = raw_lines[start..]
+                .iter()
+                .position(|line| is_code_block_start(line))
+            else {
+                let chunk = raw_lines[start..].join("\n");
+                result.extend(self.process_chunk(&chunk, path, line_number, false)?);
+                break;
+            };
+            let header_index = start + relative;
+            if header_index > start {
+                let chunk = raw_lines[start..header_index].join("\n");
+                result.extend(self.process_chunk(&chunk, path, line_number, false)?);
+            }
+            let header_number = line_number + (header_index - start);
+            result.extend(self.process_chunk(
+                raw_lines[header_index],
+                path,
+                header_number,
+                false,
+            )?);
+            let mut index = header_index + 1;
+            while index < raw_lines.len() {
+                let text = raw_lines[index];
+                result.push(SourceLine {
+                    number: header_number + (index - header_index),
+                    text: text.to_owned(),
+                });
+                index += 1;
+                if text.trim() == r"\end{code}" {
+                    break;
+                }
+            }
+            line_number = header_number + (index - header_index);
+            start = index;
+        }
+        Ok(result)
+    }
+
+    /// Обрабатывает фрагмент обычной разметки без содержимого блоков кода.
+    fn process_chunk(
+        &mut self,
+        source: &str,
+        path: &Path,
+        start_number: usize,
+        definitions_only: bool,
+    ) -> Result<Vec<SourceLine>> {
+        let stripped = source
             .lines()
             .map(without_comment)
             .collect::<Vec<_>>()
             .join("\n");
         let mut lines = Vec::new();
-        let mut input = source.as_str();
-        let mut number = 1;
+        let mut input = stripped.as_str();
+        let mut number = start_number;
         while !input.is_empty() {
             let start = input;
             let parsed = self.source_line(&mut input, definitions_only);
@@ -247,6 +308,18 @@ impl Expanded {
         self.text.push_str(fragment);
         self.after_control_word = ends_control_word(fragment);
     }
+}
+
+/// Проверяет, начинается ли строка с открывающего окружения `code`.
+fn is_code_block_start(line: &str) -> bool {
+    let mut tail = line.trim_start();
+    if command_name(tail) != Some("begin") {
+        return false;
+    }
+    if control(&mut tail).is_err() {
+        return false;
+    }
+    matches!(group(&mut tail), Ok("code"))
 }
 
 /// Проверяет, заканчивается ли фрагмент латинским управляющим словом.

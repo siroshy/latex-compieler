@@ -30,4 +30,5 @@ styles:
     size_pt: 12
 style_files:
   - styles.yaml
+code_style: code_style.yaml
 bibliography: references.yaml
