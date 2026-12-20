@@ -310,6 +310,99 @@ fn prints_yaml_bibliography_in_source_with_the_same_citation_numbers() {
     );
 }
 
+#[test]
+fn builds_title_page_from_external_yaml_file() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-title-page-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Проверка титульника\ntitle_page: title_page.yaml\nstyle_files: [styles.yaml]\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("styles.yaml"),
+        "title_theme:\n  line_spacing: 1\n  first_line_mm: 0\n  align: center\ntitle_author:\n  line_spacing: 1\n  first_line_mm: 0\n  align: right\ntitle_year:\n  line_spacing: 1\n  first_line_mm: 0\n  align: center\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("title_page.yaml"),
+        "enabled: true\nblocks:\n  - style: title_theme\n    text: |\n      Тема проекта\n      Вторая строка\n  - spacer_mm: 90\n  - style: title_author\n    text: |\n      Выполнила:\n      Иванова И. И.\n  - spacer_mm: 40\n  - style: title_year\n    text: 2027 год.\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\structsection{Введение}\nТекст.\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "<w:titlePg/>",
+        r#"<w:pStyle w:val="Named_title_theme"/>"#,
+        r#"<w:pStyle w:val="Named_title_author"/>"#,
+        r#"<w:pStyle w:val="Named_title_year"/>"#,
+        "Тема проекта",
+        "Вторая строка",
+        "Выполнила:",
+        "Иванова И. И.",
+        "2027 год.",
+        "<w:br/>",
+    ] {
+        assert!(body.contains(fragment), "пропал элемент DOCX {fragment:?}");
+    }
+    assert_eq!(body.matches(r#"w:lineRule="exact""#).count(), 2);
+    let theme = body.find("Тема проекта").unwrap();
+    let author = body.find("Выполнила:").unwrap();
+    let year = body.find("2027 год.").unwrap();
+    let intro = body.find("ВВЕДЕНИЕ").unwrap();
+    assert!(theme < author && author < year && year < intro);
+}
+
+#[test]
+fn rejects_unknown_style_on_title_page() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-title-style-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Проверка титульника\ntitle_page: title_page.yaml\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("title_page.yaml"),
+        "enabled: true\nblocks:\n  - style: missing_style\n    text: Текст\n",
+    )
+    .unwrap();
+    fs::write(output.join("text.tex"), "Текст.\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["check", "project.yaml"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains(r#"стиль "missing_style" для титульной страницы не объявлен"#)
+    );
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();

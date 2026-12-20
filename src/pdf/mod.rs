@@ -9,7 +9,7 @@ mod lists;
 mod text;
 
 use crate::Result;
-use crate::config::{Align, Style, pt};
+use crate::config::{Align, Style, TitlePageBlock, pt};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use cairo::{Context, Format, ImageSurface, PdfMetadata, PdfOutline, PdfSurface};
 use image::DynamicImage;
@@ -112,13 +112,8 @@ impl<'a> Layout<'a> {
     /// Ошибка размещения основного блока привязывается к его исходнику.
     fn assemble(&mut self) -> Result<()> {
         let doc = self.text.document;
-        if doc.project.title_page {
-            let paragraph = self.text.layout(
-                Text::plain(&doc.project.title),
-                &doc.styles.structural_heading,
-                self.width,
-            )?;
-            self.paragraph(paragraph, None, 0.0)?;
+        if doc.project.has_title_page() {
+            self.title_page()?;
             self.new_page();
         }
         let headings: Vec<_> = doc
@@ -160,6 +155,44 @@ impl<'a> Layout<'a> {
                 .text
                 .layout(body, &doc.styles.bibliography, self.width)?;
             self.paragraph(paragraph, Some(format!("Source{}", entry.number)), 0.0)?;
+        }
+        Ok(())
+    }
+
+    /// Размещает титульную страницу из блоков `title_page.yaml`.
+    ///
+    /// Пустой список блоков сохраняет прежнее поведение: вверху листа
+    /// выводится поле `title` стилем структурного заголовка. Блоки текста
+    /// используют именованные стили, а отступы задаются в миллиметрах.
+    fn title_page(&mut self) -> Result<()> {
+        let doc = self.text.document;
+        if doc.project.title_page.blocks.is_empty() {
+            let paragraph = self.text.layout(
+                Text::plain(&doc.project.title),
+                &doc.styles.structural_heading,
+                self.width,
+            )?;
+            self.paragraph(paragraph, None, 0.0)?;
+            return Ok(());
+        }
+        for block in &doc.project.title_page.blocks {
+            match block {
+                TitlePageBlock::Spacer { mm } => {
+                    let height = pt(*mm);
+                    if self.page().y + height > self.bottom + 0.001 {
+                        return Err("блоки титульной страницы не помещаются на лист".into());
+                    }
+                    self.page_mut().y += height;
+                }
+                TitlePageBlock::Text { style, text } => {
+                    let style = &doc.styles.named[style];
+                    let paragraph = self.text.layout(Text::multiline(text), style, self.width)?;
+                    if self.page().y + paragraph.height() > self.bottom + 0.001 {
+                        return Err("блоки титульной страницы не помещаются на лист".into());
+                    }
+                    self.paragraph(paragraph, None, 0.0)?;
+                }
+            }
         }
         Ok(())
     }
@@ -645,7 +678,7 @@ impl<'a> Layout<'a> {
                     y += note.after;
                 }
             }
-            if index != 0 || !doc.project.title_page {
+            if index != 0 || !doc.project.has_title_page() {
                 self.furniture(index + 1)?;
             }
             cr.show_page()?;

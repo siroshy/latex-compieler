@@ -16,24 +16,164 @@ pub const LIST_INDENT_MM: f64 = 10.0;
 ///
 /// Порядок `definitions` и `files` определяет, в какой момент каждое
 /// объявление пользовательской команды становится доступным.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Project {
     pub title: String,
-    #[serde(default)]
-    pub title_page: bool,
-    #[serde(default)]
+    pub title_page: TitlePage,
     pub page: Page,
-    #[serde(default)]
     pub contents: Contents,
     pub files: Vec<Source>,
-    #[serde(default)]
     pub definitions: Vec<PathBuf>,
-    #[serde(default)]
     pub styles: Styles,
-    #[serde(default)]
     pub style_files: Vec<PathBuf>,
     pub bibliography: Option<PathBuf>,
+}
+
+/// Исходное содержимое `project.yaml` до загрузки внешней разметки титульника.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    title: String,
+    #[serde(default)]
+    title_page: TitlePageInput,
+    #[serde(default)]
+    page: Page,
+    #[serde(default)]
+    contents: Contents,
+    files: Vec<Source>,
+    #[serde(default)]
+    definitions: Vec<PathBuf>,
+    #[serde(default)]
+    styles: Styles,
+    #[serde(default)]
+    style_files: Vec<PathBuf>,
+    bibliography: Option<PathBuf>,
+}
+
+/// Разметка титульной страницы после загрузки и проверки блоков.
+#[derive(Clone)]
+pub struct TitlePage {
+    pub enabled: bool,
+    pub blocks: Vec<TitlePageBlock>,
+}
+
+/// Блок титульной страницы: многострочный текст в именованном стиле или отступ.
+#[derive(Clone)]
+pub enum TitlePageBlock {
+    Text { style: String, text: String },
+    Spacer { mm: f64 },
+}
+
+/// Значение поля `title_page`: прежний флаг, путь к YAML или встроенный объект.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TitlePageInput {
+    Enabled(bool),
+    File(PathBuf),
+    Inline(TitlePageSpec),
+}
+
+impl Default for TitlePageInput {
+    fn default() -> Self {
+        Self::Enabled(false)
+    }
+}
+
+/// Содержимое отдельного `title_page.yaml` или встроенного объекта.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TitlePageSpec {
+    enabled: bool,
+    blocks: Vec<TitlePageBlockSpec>,
+}
+
+impl Default for TitlePageSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            blocks: Vec::new(),
+        }
+    }
+}
+
+/// Необработанный блок титульника, где ровно один вариант задан в YAML.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TitlePageBlockSpec {
+    style: Option<String>,
+    text: Option<String>,
+    spacer_mm: Option<f64>,
+}
+
+impl TitlePageInput {
+    /// Загружает внешний файл разметки или разбирает встроенное значение.
+    fn resolve(self, root: &Path) -> Result<TitlePage> {
+        match self {
+            Self::Enabled(enabled) => Ok(TitlePage {
+                enabled,
+                blocks: Vec::new(),
+            }),
+            Self::File(path) => read_yaml::<TitlePageSpec>(&root.join(path))?.resolve(),
+            Self::Inline(spec) => spec.resolve(),
+        }
+    }
+}
+
+impl TitlePageSpec {
+    /// Проверяет описание титульника и превращает его в блоки для экспортёров.
+    fn resolve(self) -> Result<TitlePage> {
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for (index, block) in self.blocks.into_iter().enumerate() {
+            blocks.push(block.resolve(index + 1)?);
+        }
+        Ok(TitlePage {
+            enabled: self.enabled,
+            blocks,
+        })
+    }
+}
+
+impl TitlePageBlockSpec {
+    /// Выбирает текст или отступ и проверяет параметры конкретного блока.
+    fn resolve(self, number: usize) -> Result<TitlePageBlock> {
+        match (self.style, self.text, self.spacer_mm) {
+            (Some(style), Some(text), None) => {
+                if !valid_key(&style) {
+                    return Err(format!(
+                        "блок титульной страницы №{number}: недопустимое имя стиля {style:?}"
+                    )
+                    .into());
+                }
+                let text = normalize_title_text(&text)
+                    .map_err(|error| format!("блок титульной страницы №{number}: {error}"))?;
+                Ok(TitlePageBlock::Text { style, text })
+            }
+            (None, None, Some(mm)) => {
+                if !mm.is_finite() || mm < 0.0 {
+                    return Err(format!(
+                        "блок титульной страницы №{number}: spacer_mm должен быть неотрицательным конечным числом"
+                    )
+                    .into());
+                }
+                Ok(TitlePageBlock::Spacer { mm })
+            }
+            _ => Err(format!(
+                "блок титульной страницы №{number}: укажи style и text либо spacer_mm"
+            )
+            .into()),
+        }
+    }
+}
+
+/// Удаляет завершающие переводы строк YAML и запрещает управляющие символы.
+fn normalize_title_text(value: &str) -> std::result::Result<String, &'static str> {
+    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.trim().is_empty() {
+        return Err("пустой текст");
+    }
+    if normalized.chars().any(|ch| ch.is_control() && ch != '\n') {
+        return Err("текст содержит управляющие символы");
+    }
+    Ok(normalized.trim_end_matches('\n').to_owned())
 }
 
 /// Подключаемый исходник и необязательный уровень его первого обычного заголовка.
@@ -257,27 +397,28 @@ impl Project {
     ///
     /// Заголовок документа, название оглавления и колонтитулы задаются
     /// однострочным текстом без управляющих символов. Поля листа должны
-    /// оставлять текстовую область не меньше 25 на 25 мм.
+    /// оставлять текстовую область не меньше 25 на 25 мм. Внешний
+    /// `title_page.yaml` загружается относительно каталога манифеста.
     pub fn load(path: &Path) -> Result<Self> {
-        let project: Self = read_yaml(path)?;
-        if project.title.trim().is_empty() || project.files.is_empty() {
+        let manifest: Manifest = read_yaml(path)?;
+        if manifest.title.trim().is_empty() || manifest.files.is_empty() {
             return Err("в project.yaml обязательны непустые title и files".into());
         }
         for (name, value) in [
-            ("title", project.title.as_str()),
-            ("contents.title", project.contents.title.as_str()),
-            ("page.header", project.page.header.as_str()),
-            ("page.footer", project.page.footer.as_str()),
+            ("title", manifest.title.as_str()),
+            ("contents.title", manifest.contents.title.as_str()),
+            ("page.header", manifest.page.header.as_str()),
+            ("page.footer", manifest.page.footer.as_str()),
         ] {
             if value.chars().any(char::is_control) {
                 return Err(format!("в {name} допустим только однострочный текст").into());
             }
         }
-        if !(1..=9).contains(&project.contents.depth) {
+        if !(1..=9).contains(&manifest.contents.depth) {
             return Err("contents.depth должен быть от 1 до 9".into());
         }
-        let margins = &project.page.margins_mm;
-        let (width, height) = project.page.format.dimensions_mm();
+        let margins = &manifest.page.margins_mm;
+        let (width, height) = manifest.page.format.dimensions_mm();
         if [margins.top, margins.right, margins.bottom, margins.left]
             .into_iter()
             .any(|value| !value.is_finite() || value < 0.0)
@@ -288,7 +429,24 @@ impl Project {
                 "поля страницы должны оставлять область текста не меньше 25 × 25 мм".into(),
             );
         }
-        Ok(project)
+        let root = path.parent().unwrap_or_else(|| Path::new("."));
+        let title_page = manifest.title_page.resolve(root)?;
+        Ok(Self {
+            title: manifest.title,
+            title_page,
+            page: manifest.page,
+            contents: manifest.contents,
+            files: manifest.files,
+            definitions: manifest.definitions,
+            styles: manifest.styles,
+            style_files: manifest.style_files,
+            bibliography: manifest.bibliography,
+        })
+    }
+
+    /// Проверяет, должна ли выводиться титульная страница.
+    pub fn has_title_page(&self) -> bool {
+        self.title_page.enabled
     }
 
     /// Разрешает наследование и проверяет все стили относительно области текста.
@@ -399,6 +557,18 @@ impl Project {
                 || !(0.0..text_height_pt).contains(&style.after_pt)
             {
                 return Err(format!("стиль {name:?} содержит недопустимые параметры").into());
+            }
+        }
+        if self.title_page.enabled {
+            for block in &self.title_page.blocks {
+                if let TitlePageBlock::Text { style, .. } = block
+                    && !named.contains_key(style)
+                {
+                    return Err(format!(
+                        "стиль {style:?} для титульной страницы не объявлен в style_files"
+                    )
+                    .into());
+                }
             }
         }
         Ok(ResolvedStyles {

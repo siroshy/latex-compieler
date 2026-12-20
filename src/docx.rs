@@ -9,7 +9,7 @@ mod lists;
 
 use self::lists::ListNumbering;
 use crate::Result;
-use crate::config::{Align, Style, pt};
+use crate::config::{Align, Style, TitlePageBlock, pt};
 use crate::markup::Inline;
 use crate::math::Math;
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
@@ -58,14 +58,18 @@ impl Word<'_> {
         let doc = self.document;
         let mut out = String::new();
         let mut new_page = false;
-        if doc.project.title_page {
-            paragraph(
-                &mut out,
-                "StructuralHeading",
-                false,
-                None,
-                &run(&doc.project.title, ""),
-            );
+        if doc.project.has_title_page() {
+            if doc.project.title_page.blocks.is_empty() {
+                paragraph(
+                    &mut out,
+                    "StructuralHeading",
+                    false,
+                    None,
+                    &run(&doc.project.title, ""),
+                );
+            } else {
+                self.title_page(&mut out);
+            }
             new_page = true;
         }
         let headings: Vec<_> = doc
@@ -190,7 +194,7 @@ impl Word<'_> {
         } else {
             r#"<w:footerReference w:type="default" r:id="Footer"/>"#
         };
-        let title = if doc.project.title_page {
+        let title = if doc.project.has_title_page() {
             "<w:titlePg/>"
         } else {
             ""
@@ -444,7 +448,15 @@ impl Word<'_> {
                 if !doc.project.page.footer.is_empty() {
                     paragraph(&mut xml, "HeaderFooter", false, None, &footer);
                 }
-                footer = field("PAGE", if doc.project.title_page { "2" } else { "1" }, "");
+                footer = field(
+                    "PAGE",
+                    if doc.project.has_title_page() {
+                        "2"
+                    } else {
+                        "1"
+                    },
+                    "",
+                );
             }
             paragraph(&mut xml, "HeaderFooter", false, None, &footer);
             xml.push_str("</w:ftr>");
@@ -475,6 +487,34 @@ impl Word<'_> {
         )?;
         package.xml("[Content_Types].xml", &format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>{types}</Types>"#))?;
         Ok(package.0.finish()?.into_inner())
+    }
+
+    /// Записывает блоки титульной страницы из `title_page.yaml`.
+    ///
+    /// Текстовый блок становится абзацем именованного стиля с явными
+    /// переносами строк, а отступ — пустым абзацем с точной высотой строки.
+    fn title_page(&self, out: &mut String) {
+        for block in &self.document.project.title_page.blocks {
+            match block {
+                TitlePageBlock::Spacer { mm } => {
+                    let height = twips(pt(*mm));
+                    write!(
+                        out,
+                        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{height}" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:pPr></w:p>"#
+                    )
+                    .unwrap();
+                }
+                TitlePageBlock::Text { style, text } => {
+                    paragraph(
+                        out,
+                        &format!("Named_{style}"),
+                        false,
+                        None,
+                        &multiline_run(text),
+                    );
+                }
+            }
+        }
     }
 
     /// Записывает разделители сносок и абзацы, связанные по номерам с телом.
@@ -835,6 +875,18 @@ fn run(text: &str, formatting: &str) -> String {
     } else {
         format!(r#"<w:r><w:rPr>{formatting}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#)
     }
+}
+
+/// Формирует содержимое абзаца, сохраняя явные переводы строк как `w:br`.
+fn multiline_run(text: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push_str("<w:r><w:br/></w:r>");
+        }
+        out.push_str(&run(line, ""));
+    }
+    out
 }
 
 /// Экранирует символы, специальные для текста и атрибутов XML.

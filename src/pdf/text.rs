@@ -47,6 +47,14 @@ impl Text<'_> {
         result
     }
 
+    /// Создаёт абзац из текста с явными переводами строк.
+    ///
+    /// Pango разбивает такой абзац на строки, сохраняя общее выравнивание
+    /// и межабзацные интервалы, как у команды `\newline` в разметке.
+    pub fn multiline(text: &str) -> Self {
+        Self::plain(&text.replace('\n', LINE_SEPARATOR))
+    }
+
     /// Дописывает видимый текст к абзацу.
     pub fn push(&mut self, text: &str) {
         self.text.push_str(text);
