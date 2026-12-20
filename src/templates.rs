@@ -4,7 +4,7 @@
 //! первом обращении встроенные шаблоны копируются туда из каталога рядом с
 //! исполняемым файлом или из исходников, чтобы пользователь мог добавлять
 //! собственные шаблоны в то же место. Шаблон — это каталог с файлами проекта
-//! и необязательным `template.yaml` с названием и описанием.
+//! и обязательным `template.yaml` с именем, названием и описанием.
 
 use crate::Result;
 use crate::config::read_yaml;
@@ -20,11 +20,14 @@ pub const DEFAULT_TEMPLATE: &str = "project";
 /// Переменная окружения для явного указания каталога шаблонов.
 pub const TEMPLATES_DIR_ENV: &str = "LATEX_COMPILER_TEMPLATES_DIR";
 
-/// Метаданные шаблона из необязательного файла `template.yaml`.
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// Метаданные шаблона из обязательного файла `template.yaml`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TemplateMetadata {
+    name: String,
+    #[serde(default)]
     title: String,
+    #[serde(default)]
     description: String,
 }
 
@@ -189,24 +192,31 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Читает необязательные метаданные шаблона и проверяет идентификатор.
-fn load_template_info(id: String, path: PathBuf) -> Result<TemplateInfo> {
+/// Читает обязательные метаданные шаблона и проверяет имя.
+fn load_template_info(path: &Path) -> Result<TemplateInfo> {
     let metadata_path = path.join("template.yaml");
-    let metadata: TemplateMetadata = if metadata_path.is_file() {
-        read_yaml(&metadata_path)?
-    } else {
-        TemplateMetadata::default()
-    };
+    if !metadata_path.is_file() {
+        return Err(format!("{}: отсутствует обязательный template.yaml", path.display()).into());
+    }
+    let metadata: TemplateMetadata = read_yaml(&metadata_path)?;
+    let name = metadata.name.trim();
+    if name.is_empty() || name != metadata.name || !valid_template_id(name) {
+        return Err(format!(
+            "{}: поле name должно быть непустым именем шаблона без пробелов по краям и разделителей пути",
+            metadata_path.display()
+        )
+        .into());
+    }
     let title = if metadata.title.trim().is_empty() {
-        id.clone()
+        name.to_owned()
     } else {
         metadata.title.trim().to_owned()
     };
     Ok(TemplateInfo {
-        id,
+        id: name.to_owned(),
         title,
         description: metadata.description.trim().to_owned(),
-        path,
+        path: path.to_path_buf(),
     })
 }
 
@@ -238,14 +248,20 @@ pub fn list_templates() -> Result<Vec<TemplateInfo>> {
                 continue;
             }
             let name = entry.file_name();
-            let Some(id) = name.to_str() else {
+            let Some(folder_name) = name.to_str() else {
                 continue;
             };
-            if id.starts_with('.') || templates.contains_key(id) {
+            if folder_name.starts_with('.') {
                 continue;
             }
-            let info = load_template_info(id.to_owned(), entry.path())?;
-            templates.insert(id.to_owned(), info);
+            // Каталоги без обязательного template.yaml не считаются шаблонами.
+            if !entry.path().join("template.yaml").is_file() {
+                continue;
+            }
+            let info = load_template_info(&entry.path())?;
+            if !templates.contains_key(&info.id) {
+                templates.insert(info.id.clone(), info);
+            }
         }
     }
 
@@ -296,24 +312,14 @@ fn valid_template_id(id: &str) -> bool {
 
 /// Проверяет и копирует проект из `source_dir` в хранилище шаблонов.
 ///
-/// Идентификатор шаблона берётся из имени каталога. В исходном каталоге
-/// должны быть `project.yaml` и проходящий проверку проект; необязательный
-/// `template.yaml` задаёт название и описание для списка шаблонов.
+/// Имя шаблона берётся из обязательного `template.yaml` в поле `name`.
+/// В исходном каталоге должны быть `project.yaml` и проходящий проверку
+/// проект; `template.yaml` также задаёт название и описание для списка.
 /// Служебные каталоги сборки, `.git` и временные файлы не копируются.
 /// Существующий шаблон с тем же именем не перезаписывается.
 pub fn install_template(source_dir: &Path) -> Result<TemplateInfo> {
-    let id = source_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| valid_template_id(name))
-        .ok_or_else(|| {
-            format!(
-                "{}: не удалось определить допустимое имя шаблона по имени каталога",
-                source_dir.display()
-            )
-        })?
-        .to_owned();
-    let metadata = load_template_info(id.clone(), source_dir.to_path_buf())?;
+    let metadata = load_template_info(source_dir)?;
+    let id = metadata.id.clone();
     let manifest = source_dir.join("project.yaml");
     if !manifest.is_file() {
         return Err(format!(
@@ -367,10 +373,8 @@ pub fn install_template(source_dir: &Path) -> Result<TemplateInfo> {
         return Err(format!("{}: {error}", destination.display()).into());
     }
     Ok(TemplateInfo {
-        id,
-        title: metadata.title,
-        description: metadata.description,
         path: destination,
+        ..metadata
     })
 }
 
