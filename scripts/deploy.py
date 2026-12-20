@@ -43,11 +43,13 @@ SEMVER_RE = re.compile(
 SYSTEM_DLLS = {
     "advapi32.dll",
     "bcrypt.dll",
+    "bcryptprimitives.dll",
     "cfgmgr32.dll",
     "comctl32.dll",
     "comdlg32.dll",
     "crypt32.dll",
     "cryptbase.dll",
+    "cryptsp.dll",
     "d3d11.dll",
     "dbghelp.dll",
     "devobj.dll",
@@ -521,6 +523,8 @@ def collect_windows_dlls(
     """Рекурсивно копирует несистемные DLL из MSYS2 UCRT64 рядом с exe."""
     bin_dir = msys2_root / "ucrt64" / "bin"
     available = {path.name.lower(): path for path in bin_dir.glob("*.dll")}
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    system32 = system_root / "System32"
     objdump = find_objdump(msys2_root)
     copied: dict[str, Path] = {}
     queue = [binary]
@@ -532,6 +536,10 @@ def collect_windows_dlls(
                 continue
             candidate = available.get(lowered)
             if candidate is None:
+                # Некоторые системные DLL (например, bcryptprimitives.dll)
+                # отсутствуют в статическом списке, но поставляются Windows.
+                if (system32 / dll_name).is_file():
+                    continue
                 raise DeployError(
                     f"Не найдена зависимость {dll_name} для {source.name} в {bin_dir}"
                 )
