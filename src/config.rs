@@ -4,6 +4,7 @@
 //! поля. После этого компилятор проверяет геометрию страницы и строит полные
 //! стили. PDF и DOCX получают одинаковые значения шрифтов, интервалов и полей.
 
+use crate::code::{CodeStyle, load_code_style};
 use crate::title_page::{TitlePage, TitlePageInput};
 use crate::{Result, read_text};
 use serde::Deserialize;
@@ -26,6 +27,7 @@ pub struct Project {
     pub definitions: Vec<PathBuf>,
     pub styles: Styles,
     pub style_files: Vec<PathBuf>,
+    pub code_style: Option<PathBuf>,
     pub bibliography: Option<PathBuf>,
 }
 
@@ -47,6 +49,7 @@ struct Manifest {
     styles: Styles,
     #[serde(default)]
     style_files: Vec<PathBuf>,
+    code_style: Option<PathBuf>,
     bibliography: Option<PathBuf>,
 }
 
@@ -256,6 +259,7 @@ pub struct ResolvedStyles {
     pub caption: Style,
     pub footnote: Style,
     pub bibliography: Style,
+    pub code: Option<CodeStyle>,
     pub named: BTreeMap<String, Style>,
 }
 
@@ -314,6 +318,7 @@ impl Project {
             definitions: manifest.definitions,
             styles: manifest.styles,
             style_files: manifest.style_files,
+            code_style: manifest.code_style,
             bibliography: manifest.bibliography,
         })
     }
@@ -443,6 +448,11 @@ impl Project {
                 }
             }
         }
+        let code = self
+            .code_style
+            .as_ref()
+            .map(|file| load_code_style(&root.join(file)))
+            .transpose()?;
         Ok(ResolvedStyles {
             body,
             math_font: math_font.to_owned(),
@@ -452,6 +462,7 @@ impl Project {
             caption,
             footnote,
             bibliography,
+            code,
             named,
         })
     }

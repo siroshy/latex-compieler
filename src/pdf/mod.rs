@@ -9,6 +9,7 @@ mod lists;
 mod text;
 
 use crate::Result;
+use crate::code::Token;
 use crate::config::{Align, Style, pt};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
@@ -84,12 +85,28 @@ enum Draw {
     Image(ImageSurface, f64, f64, f64, f64),
     Border(f64, f64, f64, f64),
     Rule(f64, f64, f64, f64),
+    Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        fill: Option<(f64, f64, f64)>,
+        stroke: Option<(f64, f64, f64)>,
+        stroke_width: f64,
+    },
     Destination(String, f64),
     ContentsPage {
         destination: String,
         y: f64,
         leader_left: f64,
     },
+}
+
+/// Измеренные строки блока кода: номер, содержимое и полная высота строки.
+struct CodeLine {
+    number: Option<Paragraph>,
+    content: Paragraph,
+    height: f64,
 }
 
 impl Page {
@@ -567,6 +584,180 @@ impl<'a> Layout<'a> {
             } => {
                 self.table(rows, caption, target)?;
             }
+            BlockKind::Code {
+                tokens,
+                caption,
+                target,
+            } => {
+                self.code(tokens, caption, target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Размещает блок кода с подписью, нумерацией строк и переносом длинных строк.
+    ///
+    /// Номера строк рисуются в отдельной колонке только у первой визуальной
+    /// строки логической строки. При переносе продолжение остаётся в колонке
+    /// кода с визуальным отступом; блок может занимать несколько страниц.
+    fn code(
+        &mut self,
+        tokens: &[Vec<Token>],
+        caption: &[crate::markup::Inline],
+        target: &Target,
+    ) -> Result<()> {
+        let style = self
+            .text
+            .document
+            .styles
+            .code
+            .as_ref()
+            .ok_or("для блока code укажите code_style в project.yaml")?
+            .clone();
+        let caption = self.caption("Листинг", caption, target, Align::Left)?;
+        let padding = pt(style.padding_mm);
+        let code_font = Style {
+            font: style.font.clone(),
+            size_pt: style.size_pt,
+            line_spacing: style.line_spacing,
+            first_line_mm: 0.0,
+            before_pt: 0.0,
+            after_pt: 0.0,
+            bold: false,
+            italic: false,
+            align: Align::Left,
+        };
+        let numbers = if style.line_numbers.enabled {
+            (0..tokens.len())
+                .map(|index| style.line_numbers.label(index))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let number_width = if style.line_numbers.enabled {
+            let longest = numbers
+                .iter()
+                .max_by_key(|value| value.chars().count())
+                .map(String::as_str)
+                .unwrap_or_default();
+            if longest.is_empty() {
+                0.0
+            } else {
+                let paragraph = self
+                    .text
+                    .layout(Text::plain(longest), &code_font, self.width)?;
+                paragraph
+                    .lines
+                    .iter()
+                    .map(|line| line.right_edge())
+                    .fold(0.0, f64::max)
+            }
+        } else {
+            0.0
+        };
+        let content_width = self.width - 2.0 * padding - number_width;
+        if content_width < 1.0 {
+            return Err("слишком узкая область для блока кода".into());
+        }
+        let mut prepared = Vec::with_capacity(tokens.len());
+        for (index, line_tokens) in tokens.iter().enumerate() {
+            let mut text = Text::default();
+            if line_tokens.is_empty() {
+                text.push(" ");
+            } else {
+                for token in line_tokens {
+                    let token_style = style.token_style(token.kind);
+                    text.styled(
+                        &token.text,
+                        token_style.color,
+                        token_style.bold,
+                        token_style.italic,
+                    );
+                }
+            }
+            let content = self.text.layout(text, &code_font, content_width)?;
+            let number = if style.line_numbers.enabled {
+                let mut number_text = Text::default();
+                number_text.styled(&numbers[index], style.line_numbers.color, false, false);
+                Some(
+                    self.text
+                        .layout(number_text, &code_font, number_width.max(1.0))?,
+                )
+            } else {
+                None
+            };
+            let height = content
+                .height()
+                .max(number.as_ref().map_or(0.0, Paragraph::height));
+            prepared.push(CodeLine {
+                number,
+                content,
+                height,
+            });
+        }
+        if let Some(first) = prepared.first() {
+            self.ensure(caption.height() + 2.0 * padding + first.height, 0.0)?;
+        }
+        self.destination(target.bookmark());
+        self.paragraph(caption, None, 0.0)?;
+        let mut index = 0;
+        while index < prepared.len() {
+            if self.page().y + 2.0 * padding + prepared[index].height > self.bottom + 0.001 {
+                self.new_page();
+            }
+            let available = self.bottom - self.page().y;
+            if 2.0 * padding + prepared[index].height > available + 0.001 {
+                return Err("строка блока кода не помещается на страницу".into());
+            }
+            let mut end = index;
+            let mut total = 2.0 * padding;
+            while end < prepared.len() && total + prepared[end].height <= available + 0.001 {
+                total += prepared[end].height;
+                end += 1;
+            }
+            let chunk_y = self.page().y;
+            let fill = style.background.map(|color| color.floats());
+            let stroke = style
+                .border_color
+                .filter(|_| style.border_width_mm > 0.0)
+                .map(|color| color.floats());
+            if fill.is_some() || stroke.is_some() {
+                let x = self.left;
+                let width = self.width;
+                self.page_mut().objects.push(Draw::Rect {
+                    x,
+                    y: chunk_y,
+                    width,
+                    height: total,
+                    fill,
+                    stroke,
+                    stroke_width: pt(style.border_width_mm),
+                });
+            }
+            self.page_mut().y = chunk_y + padding;
+            let number_x = self.left + padding;
+            let content_x = self.left + padding + number_width;
+            for line in &prepared[index..end] {
+                let y = self.page().y;
+                if let Some(number) = &line.number
+                    && let Some(first_line) = number.lines.first()
+                {
+                    self.page_mut()
+                        .objects
+                        .push(Draw::Line(first_line.clone(), number_x, y));
+                }
+                let mut content_y = y;
+                for visual in &line.content.lines {
+                    let height = visual.height;
+                    self.page_mut()
+                        .objects
+                        .push(Draw::Line(visual.clone(), content_x, content_y));
+                    content_y += height;
+                }
+                self.page_mut().y = y + line.height;
+            }
+            self.page_mut().y += padding;
+            index = end;
         }
         Ok(())
     }
@@ -837,6 +1028,27 @@ impl<'a> Layout<'a> {
                         cr.set_source_rgb(0.0, 0.0, 0.0);
                         cr.rectangle(*x, *y, *width, *height);
                         cr.fill()?;
+                    }
+                    Draw::Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        fill,
+                        stroke,
+                        stroke_width,
+                    } => {
+                        if let Some((red, green, blue)) = fill {
+                            cr.set_source_rgb(*red, *green, *blue);
+                            cr.rectangle(*x, *y, *width, *height);
+                            cr.fill()?;
+                        }
+                        if let Some((red, green, blue)) = stroke {
+                            cr.set_source_rgb(*red, *green, *blue);
+                            cr.set_line_width(*stroke_width);
+                            cr.rectangle(*x, *y, *width, *height);
+                            cr.stroke()?;
+                        }
                     }
                     Draw::Destination(name, y) => {
                         cr.tag_begin(

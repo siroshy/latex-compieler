@@ -10,3 +10,14 @@
 \end{equation}
 
 \style{remark}{Примечание. В расчёте используются два измерения.}
+
+На листинге~\ref{lst:average} приведена функция расчёта среднего значения.
+
+\begin{code}{python}{Функция расчёта среднего значения}{lst:average}
+def average(values: list[float]) -> float:
+    """Вернуть среднее арифметическое."""
+    if not values:  # пустой список, 100% случаев
+        return 0.0
+    separator = "\n"
+    return sum(values) / len(values)
+\end{code}

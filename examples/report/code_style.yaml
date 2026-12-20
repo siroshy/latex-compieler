@@ -1,0 +1,52 @@
+font: DejaVu Sans Mono
+size_pt: 10
+line_spacing: 1.15
+tab_width: 4
+padding_mm: 2
+background: "#f6f8fa"
+border_color: "#d0d7de"
+border_width_mm: 0.2
+line_numbers:
+  enabled: true
+  color: "#57606a"
+  start: 1
+  format: "{n}"
+  separator: "  "
+tokens:
+  plain:
+    color: "#24292f"
+  keyword:
+    color: "#cf222e"
+    bold: true
+  string:
+    color: "#0a3069"
+  number:
+    color: "#0550ae"
+  comment:
+    color: "#6e7781"
+    italic: true
+  function:
+    color: "#8250df"
+  class:
+    color: "#953800"
+    bold: true
+  type:
+    color: "#953800"
+  variable:
+    color: "#24292f"
+  constant:
+    color: "#0550ae"
+  operator:
+    color: "#0550ae"
+  punctuation:
+    color: "#57606a"
+  decorator:
+    color: "#8250df"
+  preprocessor:
+    color: "#cf222e"
+  tag:
+    color: "#116329"
+  attribute:
+    color: "#0550ae"
+  property:
+    color: "#0550ae"

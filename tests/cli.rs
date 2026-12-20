@@ -574,6 +574,145 @@ fn validates_extended_title_page_blocks() {
 }
 
 #[test]
+fn builds_colored_code_block_and_literal_contents() {
+    let output = std::env::temp_dir().join(format!("latex-compiler-code-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Проверка блока кода\ntitle_page: false\ncode_style: code_style.yaml\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("code_style.yaml"),
+        "font: DejaVu Sans Mono\nsize_pt: 10\nline_spacing: 1.1\ntab_width: 4\npadding_mm: 1\nbackground: \"#f6f8fa\"\nborder_color: \"#d0d7de\"\nline_numbers:\n  enabled: true\n  color: \"#57606a\"\n  start: 1\n  format: \"{n}\"\n  separator: \"  \"\ntokens:\n  plain: { color: \"#24292f\" }\n  keyword: { color: \"#cf222e\", bold: true }\n  function: { color: \"#8250df\" }\n  string: { color: \"#0a3069\" }\n  comment: { color: \"#6e7781\", italic: true }\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r#"Смотри листинг~\ref{lst:demo}.
+
+\begin{code}{python}{Функция приветствия}{lst:demo}
+def hello():
+    \uncertain_command % literal
+    print("100% \mytheme")  # комментарий
+\end{code}
+"#,
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "<w:pStyle w:val=\"Code\"/>",
+        "<w:color w:val=\"CF222E\"/>",
+        "<w:color w:val=\"8250DF\"/>",
+        "<w:color w:val=\"0A3069\"/>",
+        "<w:color w:val=\"6E7781\"/>",
+        "<w:i/>",
+        "<w:b/>",
+        "<w:shd ",
+        "<w:tblBorders>",
+        "<w:gridCol ",
+        "Листинг ",
+        "Функция приветствия",
+        "uncertain_command",
+        "literal",
+        r#"%</w:t>"#,
+        r#"100% \mytheme"#,
+        "SEQ Листинг",
+        "REF Target1",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+}
+
+#[test]
+fn validates_code_style_and_code_language() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-code-errors-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Ошибки кода\ncode_style: code_style.yaml\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(output.join("text.tex"), "Текст.\n").unwrap();
+    let cases = [
+        (
+            "font: DejaVu Sans Mono\ntokens:\n  keyword: { color: \"bad\" }\n",
+            "tokens.keyword.color",
+        ),
+        (
+            "font: DejaVu Sans Mono\ntokens:\n  unknown: { color: \"#000000\" }\n",
+            "неизвестная группа токенов",
+        ),
+        (
+            "font: DejaVu Sans Mono\nline_numbers:\n  format: \"no-number\"\n",
+            "line_numbers.format должен содержать {n}",
+        ),
+        ("font: DejaVu Sans Mono\n", ""),
+    ];
+    for (style, expected) in cases {
+        fs::write(output.join("code_style.yaml"), style).unwrap();
+        fs::write(
+            output.join("text.tex"),
+            if expected.is_empty() {
+                "\\begin{code}{unknown}{Подпись}{lst:bad}\nx\n\\end{code}\n"
+            } else {
+                "Текст.\n"
+            },
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        if !expected.is_empty() {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains(expected),
+                "в ошибке {stderr:?} нет {expected:?}"
+            );
+        }
+    }
+    fs::write(output.join("code_style.yaml"), "font: DejaVu Sans Mono\n").unwrap();
+    fs::remove_file(output.join("code_style.yaml")).unwrap();
+    fs::write(
+        output.join("project.yaml"),
+        "title: Ошибки кода\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\begin{code}{python}{Подпись}{lst:bad}\nx\n\\end{code}\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["check", "project.yaml"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("укажите code_style"));
+}
+
+#[test]
 fn stores_cached_page_numbers_in_docx_contents() {
     let output =
         std::env::temp_dir().join(format!("latex-compiler-toc-pages-{}", std::process::id()));
