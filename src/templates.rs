@@ -285,6 +285,150 @@ fn collect_template_files(
     Ok(())
 }
 
+/// Проверяет, что имя каталога шаблона пригодно для идентификатора.
+fn valid_template_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+}
+
+/// Проверяет и копирует проект из `source_dir` в хранилище шаблонов.
+///
+/// Идентификатор шаблона берётся из имени каталога. В исходном каталоге
+/// должны быть `project.yaml` и проходящий проверку проект; необязательный
+/// `template.yaml` задаёт название и описание для списка шаблонов.
+/// Служебные каталоги сборки, `.git` и временные файлы не копируются.
+/// Существующий шаблон с тем же именем не перезаписывается.
+pub fn install_template(source_dir: &Path) -> Result<TemplateInfo> {
+    let id = source_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| valid_template_id(name))
+        .ok_or_else(|| {
+            format!(
+                "{}: не удалось определить допустимое имя шаблона по имени каталога",
+                source_dir.display()
+            )
+        })?
+        .to_owned();
+    let metadata = load_template_info(id.clone(), source_dir.to_path_buf())?;
+    let manifest = source_dir.join("project.yaml");
+    if !manifest.is_file() {
+        return Err(format!(
+            "{}: в каталоге шаблона нет project.yaml",
+            source_dir.display()
+        )
+        .into());
+    }
+    crate::model::Document::load(&manifest).map_err(|error| {
+        format!(
+            "{}: некорректный проект шаблона: {error}",
+            source_dir.display()
+        )
+    })?;
+
+    let user_root = user_templates_dir()?;
+    fs::create_dir_all(&user_root).map_err(|error| format!("{}: {error}", user_root.display()))?;
+    let destination = user_root.join(&id);
+    if destination.exists() {
+        return Err(format!(
+            "{}: шаблон {id:?} уже установлен; удалите или переименуйте его перед повторной установкой",
+            destination.display()
+        )
+        .into());
+    }
+
+    // Копирование идёт во временный каталог рядом с целевым, чтобы ошибка
+    // не оставляла в хранилище частично установленный шаблон.
+    let mut temporary = None;
+    for attempt in 0..1000u32 {
+        let candidate = user_root.join(format!(".{id}.{}.{attempt}.tmp", std::process::id()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                temporary = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!("{}: {error}", candidate.display()).into());
+            }
+        }
+    }
+    let temporary =
+        temporary.ok_or("не удалось создать временный каталог для установки шаблона")?;
+    if let Err(error) = copy_template_source(source_dir, &temporary) {
+        let _ = fs::remove_dir_all(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temporary, &destination) {
+        let _ = fs::remove_dir_all(&temporary);
+        return Err(format!("{}: {error}", destination.display()).into());
+    }
+    Ok(TemplateInfo {
+        id,
+        title: metadata.title,
+        description: metadata.description,
+        path: destination,
+    })
+}
+
+/// Проверяет, нужно ли пропустить служебный файл при установке шаблона.
+fn is_temporary_template_file(name: &str) -> bool {
+    name == "Thumbs.db"
+        || name == ".DS_Store"
+        || name.ends_with(".tmp")
+        || name.contains(".tmp.")
+        || name.ends_with('~')
+}
+
+/// Копирует файлы проекта шаблона без результатов сборки и служебных файлов.
+fn copy_template_source(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("{}: {error}", destination.display()))?;
+    copy_template_entries(source, destination, true)
+}
+
+/// Рекурсивно копирует содержимое каталога шаблона.
+fn copy_template_entries(source: &Path, destination: &Path, is_root: bool) -> Result<()> {
+    let mut entries = fs::read_dir(source)
+        .map_err(|error| format!("{}: {error}", source.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+        if file_type.is_dir() {
+            if name == ".git"
+                || (is_root
+                    && matches!(
+                        name.as_ref(),
+                        "build" | "dist" | ".idea" | ".vscode" | ".svn"
+                    ))
+            {
+                continue;
+            }
+            let destination_path = destination.join(entry.file_name());
+            fs::create_dir_all(&destination_path)
+                .map_err(|error| format!("{}: {error}", destination_path.display()))?;
+            copy_template_entries(&entry.path(), &destination_path, false)?;
+        } else if file_type.is_file() {
+            if is_temporary_template_file(&name) {
+                continue;
+            }
+            let destination_path = destination.join(entry.file_name());
+            fs::copy(entry.path(), &destination_path)
+                .map_err(|error| format!("{}: {error}", destination_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Создаёт файлы шаблона в каталоге `target`.
 ///
 /// Сначала проверяются конфликты со всеми целевыми файлами, чтобы ошибка не

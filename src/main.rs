@@ -10,6 +10,7 @@
 //! Команда `check` останавливается после сборки модели. Команда `build`
 //! формирует выбранные файлы и записывает их в каталог результатов.
 //! Команда `init` создаёт стандартный проект в текущем каталоге по шаблону.
+//! Команда `install template` добавляет текущий проект в хранилище шаблонов.
 
 mod code;
 mod config;
@@ -47,11 +48,12 @@ fn run() -> Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]\n  latex-compiler init [--template ШАБЛОН]\n  latex-compiler init --list-templates\n  latex-compiler --version"
+                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]\n  latex-compiler init [--template ШАБЛОН]\n  latex-compiler init --list-templates\n  latex-compiler install template\n  latex-compiler --version"
             );
             return Ok(());
         }
         Some("init") => return run_init(args),
+        Some("install") => return run_install(args),
         Some("templates" | "list-templates") => return print_templates(),
         Some("check") => false,
         Some("build") => true,
@@ -160,6 +162,49 @@ fn run_init(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         template.id, template.title
     );
     println!("Каталог проекта: {}", target.display());
+    Ok(())
+}
+
+/// Выполняет команду `install template`: устанавливает текущий проект как шаблон.
+///
+/// Каталог вызова должен содержать корректный проект с `project.yaml`.
+/// Необязательный `template.yaml` задаёт название и описание шаблона.
+fn run_install(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let action = args
+        .next()
+        .ok_or("ожидается `install template` или `install --help`")?;
+    match action.to_str() {
+        Some("--help" | "-h") => {
+            println!("Использование:\n  latex-compiler install template");
+            return Ok(());
+        }
+        Some("template") => {}
+        _ => {
+            return Err(format!(
+                "неизвестный объект установки {:?}; поддерживается только `template`",
+                action
+            )
+            .into());
+        }
+    }
+    if let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--help" | "-h") => {
+                println!("Использование:\n  latex-compiler install template");
+                return Ok(());
+            }
+            _ => return Err("лишний аргумент командной строки".into()),
+        }
+    }
+    let source = std::env::current_dir()
+        .map_err(|error| format!("не удалось определить текущий каталог: {error}"))?;
+    let template = templates::install_template(&source)?;
+    println!(
+        "Шаблон «{}» ({}) установлен в {}.",
+        template.id,
+        template.title,
+        template.path.display()
+    );
     Ok(())
 }
 
