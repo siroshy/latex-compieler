@@ -4,6 +4,11 @@
 ; каталог с exe, DLL из MSYS2 UCRT64, лицензией, README и примерами
 ; и передаёт пути через директивы /D. При ручном запуске ISCC значения
 ; ниже можно переопределить теми же директивами.
+;
+; По умолчанию установка идёт для текущего пользователя без прав
+; администратора (в %LOCALAPPDATA%\Programs и HKCU\Environment). В диалоге
+; или ключами /ALLUSERS и /CURRENTUSER можно выбрать установку для всех
+; пользователей с повышением прав.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -50,7 +55,8 @@ DefaultGroupName=latex-compiler
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseName}
 Compression=lzma2
@@ -73,18 +79,38 @@ Name: "{group}\latex-compiler"; Filename: "{app}\latex-compiler.exe"
 Name: "{group}\Удалить latex-compiler"; Filename: "{uninstallexe}"
 
 [Registry]
-Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}'))
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: IsAdminInstallMode and NeedsAddPath(ExpandConstant('{app}'))
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: (not IsAdminInstallMode) and NeedsAddPath(ExpandConstant('{app}'))
 
 [Code]
+function QueryPath(var Value: string): Boolean;
+begin
+  if IsAdminInstallMode then
+    Result := RegQueryStringValue(
+      HKEY_LOCAL_MACHINE,
+      'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+      'Path', Value)
+  else
+    Result := RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Value);
+end;
+
+procedure WritePath(const Value: string);
+begin
+  if IsAdminInstallMode then
+    RegWriteExpandStringValue(
+      HKEY_LOCAL_MACHINE,
+      'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+      'Path', Value)
+  else
+    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Value);
+end;
+
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
 begin
-  if not RegQueryStringValue(
-    HKEY_LOCAL_MACHINE,
-    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
-    'Path', OrigPath)
-  then begin
+  if not QueryPath(OrigPath) then
+  begin
     Result := True;
     exit;
   end;
@@ -97,11 +123,8 @@ var
   P: Integer;
 begin
   AppDir := ExpandConstant('{app}');
-  if not RegQueryStringValue(
-    HKEY_LOCAL_MACHINE,
-    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
-    'Path', OrigPath)
-  then exit;
+  if not QueryPath(OrigPath) then
+    exit;
   NewPath := '';
   Rest := OrigPath;
   while Rest <> '' do
@@ -125,10 +148,7 @@ begin
     end;
   end;
   if NewPath <> OrigPath then
-    RegWriteExpandStringValue(
-      HKEY_LOCAL_MACHINE,
-      'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
-      'Path', NewPath);
+    WritePath(NewPath);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
