@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Прочитать VERSION
+        id: version
+        shell: bash
+        run: |
+          version="$(tr -d '\r\n' < VERSION)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Проверить согласованность версии
+        shell: bash
+        run: python scripts/deploy.py --check-version-only --version "${{ steps.version.outputs.version }}"
+
+      - name: Проверить отсутствие тега
+        shell: bash
+        run: |
+          tag="v${{ steps.version.outputs.version }}"
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Тег $tag уже существует. Поднимите версию в VERSION." >&2
+            exit 1
+          fi
+          if [ "$status" -ne 2 ]; then
+            echo "Не удалось проверить наличие тега $tag в origin (код $status)." >&2
+            exit "$status"
+          fi
+
+  build:
+    needs: prepare
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main'
+    uses: ./.github/workflows/build-release.yml
+    with:
+      ref: ${{ github.event.pull_request.merge_commit_sha }}
+      version: ${{ needs.prepare.outputs.version }}
+    secrets: inherit
+
+  release:
+    needs: [prepare, build]
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+
+      - name: Подготовить файлы релиза
+        shell: bash
+        run: |
+          mkdir -p release-files
+          for platform in linux windows macos; do
+            dir="artifacts/release-$platform"
+            if [ ! -d "$dir" ]; then
+              echo "Не найден артефакт release-$platform" >&2
+              exit 1
+            fi
+            while IFS= read -r -d '' file; do
+              name="$(basename "$file")"
+              if [ "$name" = "SHA256SUMS" ]; then
+                cp "$file" "release-files/SHA256SUMS-$platform"
+              else
+                cp "$file" "release-files/$name"
+              fi
+            done < <(find "$dir" -type f -print0)
+          done
+          ls -l release-files
+
+      - name: Создать GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release create "$TAG" release-files/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.event.pull_request.merge_commit_sha }}" \
+            --title "latex-compiler $VERSION" \
+            --generate-notes

@@ -25,6 +25,7 @@ cargo run -- build examples/report/project.yaml --format docx --out-dir build/wo
 Флаг `--format` принимает `pdf`, `docx` или `both`.
 Если путь к проекту пропущен, команда ищет `project.yaml` в текущей папке.
 Ошибки в исходниках содержат путь к файлу и номер строки начала блока.
+Команда `latex-compiler --version` печатает версию сборщика из `Cargo.toml`.
 
 ## Документация для разработчиков
 
@@ -84,6 +85,92 @@ pacman -S --needed mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc \
 $env:Path = "C:\msys64\ucrt64\bin;$env:Path"
 .\target\x86_64-pc-windows-gnu\release\latex-compiler.exe build examples/report/project.yaml
 ```
+
+## Версия и выпуск релиза
+
+Версия проекта хранится в файле [`VERSION`](VERSION) в формате `MAJOR.MINOR.PATCH`
+без префикса `v`. Перед сборкой релиза `scripts/deploy.py` автоматически
+синхронизирует это значение с `version` в `Cargo.toml` и `Cargo.lock`.
+После изменения версии в `VERSION` достаточно запустить deploy или закоммитить
+обновлённые файлы манифеста.
+
+Deploy-скрипт собирает пакеты в `dist/<версия>/<платформа>/` и пишет для каждого
+каталога контрольные суммы `SHA256SUMS`:
+
+```bash
+python3 scripts/deploy.py --platform linux
+```
+
+На текущей ОС так собирается один пакет:
+
+- **Linux** — архив `latex-compiler-<версия>-linux-<арх>.tar.gz` и пакет
+  `.deb` (нужны `cargo`, `pkg-config`, `dpkg-deb` и зависимости Cairo/Pango из
+  раздела установки). В `.deb` устанавливается `/usr/bin/latex-compiler`,
+  документация и примеры в `/usr/share/doc/latex-compiler/`.
+- **Windows x64** — portable-архив `.zip` и установщик Inno Setup
+  `latex-compiler-<версия>-windows-x64-setup.exe`. Нужны MSYS2 UCRT64
+  с пакетами из раздела выше, PowerShell и Inno Setup 6 с `ISCC.exe` в `PATH`
+  или в каталоге `INNO_SETUP_HOME`. Скрипт сам собирает exe, рекурсивно копирует
+  необходимые DLL из `ucrt64/bin` и передаёт параметры в
+  [`packaging/windows/latex-compiler.iss`](packaging/windows/latex-compiler.iss).
+  По умолчанию установщик ставит программу только для текущего пользователя
+  без прав администратора: в `%LOCALAPPDATA%\Programs\latex-compiler`, ярлыки
+  в пользовательское меню «Пуск» и каталог в пользовательский `PATH`
+  (`HKCU\Environment`). В диалоге установки или ключами `/ALLUSERS` и
+  `/CURRENTUSER` можно выбрать установку для всех пользователей с повышением
+  прав — тогда используются `Program Files` и системный `PATH`. Установщик
+  показывает лицензию и удаляет запись из `PATH` при деинсталляции. Если MSYS2
+  установлен не в `C:\msys64`, передайте `--msys2-root ПУТЬ` или задайте
+  переменную `MSYS2_ROOT`.
+- **macOS** — `.app`-бандл, архив `.zip` и образ `.dmg` для текущей архитектуры.
+  Нужны Xcode Command Line Tools, `hdiutil` и зависимости
+  `brew install cairo pango pkg-config`. Бандл подписывается ad-hoc подписью;
+  для распространения без предупреждений Gatekeeper потребуется Developer ID
+  и нотаризация.
+
+Чтобы одной командой собрать релиз сразу для Windows, macOS и Linux, отправьте
+изменения в GitHub и запустите:
+
+```bash
+python3 scripts/deploy.py --platform all
+```
+
+Скрипт проверит чистоту ветки и совпадение с `origin`, запустит workflow
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) через GitHub CLI
+(`gh`) на нативных runner'ах трёх ОС и скачает готовые пакеты в
+`dist/<версия>/<платформа>/`. Для отдельной платформы на её собственной ОС
+используйте `--platform linux`, `--platform windows` или `--platform macos`.
+Каталог `dist/` исключён из Git.
+
+### Автоматический релиз при слиянии PR в `main`
+
+Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml)
+запускается при слиянии pull request в `main` (`pull_request: closed`, только
+когда `merged == true`). Он:
+
+1. Проверяет, что `VERSION` совпадает с `Cargo.toml` и `Cargo.lock`, и что тег
+   `v<версия>` ещё не существует. При расхождении или уже существующем теге
+   сборка останавливается до запуска runner'ов.
+2. Собирает пакеты Linux, Windows и macOS через общий workflow
+   [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml).
+3. Публикует GitHub Release с тегом `v<версия>` и прикрепляет к нему пакеты
+   всех платформ и отдельные `SHA256SUMS-<платформа>`.
+
+Workflow должен находиться в ветке по умолчанию `main`, иначе GitHub не увидит
+его при событии слияния PR. Для локальной проверки сборки без публикации
+релиза остаётся ручной `deploy.yml`.
+
+Для подписи артефактов можно заранее задать секреты репозитория; если они не
+заданы, Windows-установщик собирается без Authenticode, а macOS использует
+ad-hoc подпись:
+
+- `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` — PFX-сертификат
+  в base64 и пароль для подписи exe и установщика через `signtool`;
+- `MACOS_CERTIFICATE_BASE64`, `MACOS_CERTIFICATE_PASSWORD`,
+  `MACOS_SIGN_IDENTITY` — сертификат Developer ID Application в base64, пароль
+  и имя identity для `codesign`;
+- `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID`, `MACOS_NOTARY_PASSWORD` —
+  учётные данные для `notarytool` и stapling при нотаризации macOS.
 
 ## Настройки проекта
 

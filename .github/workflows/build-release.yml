@@ -1,0 +1,145 @@
+name: Build release
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Коммит или ссылка для сборки
+        required: true
+        type: string
+      version:
+        description: Ожидаемая версия из VERSION
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Сборка ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    env:
+      # Секреты задаются в настройках репозитория. Если они пусты,
+      # Windows-установщик остаётся без подписи, а macOS использует ad-hoc.
+      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+      MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+      MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Проверить версию
+        shell: bash
+        run: |
+          actual="$(tr -d '\r\n' < VERSION)"
+          if [ "$actual" != "${{ inputs.version }}" ]; then
+            echo "VERSION=$actual, а запущена сборка версии ${{ inputs.version }}" >&2
+            exit 1
+          fi
+          python scripts/deploy.py --check-version-only --version "$actual"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Зависимости Linux
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcairo2-dev libpango1.0-dev \
+            fonts-liberation fonts-dejavu-extra
+
+      - name: Зависимости macOS
+        if: matrix.platform == 'macos'
+        run: brew install cairo pango pkg-config
+
+      - name: MSYS2 UCRT64 для Windows
+        if: matrix.platform == 'windows'
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-cairo
+            mingw-w64-ucrt-x86_64-pango
+
+      - name: Inno Setup для Windows
+        if: matrix.platform == 'windows'
+        run: choco install innosetup --no-progress -y
+
+      - name: Подготовить сертификат Windows
+        if: matrix.platform == 'windows' && env.WINDOWS_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        run: |
+          $certPath = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes(
+            $certPath,
+            [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+          "WINDOWS_SIGN_CERTIFICATE=$certPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+            -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like '*\x64\signtool.exe' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if ($signtool) {
+            "SIGNTOOL=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Подготовить сертификат macOS
+        if: matrix.platform == 'macos' && env.MACOS_CERTIFICATE_BASE64 != ''
+        shell: bash
+        env:
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}-build-keychain
+        run: |
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          echo "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain"
+          security list-keychain -d user -s "$keychain"
+
+      - name: Собрать пакет
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: python scripts/deploy.py --platform ${{ matrix.platform }} --version "${{ inputs.version }}" --check-version
+
+      - name: Загрузить артефакты
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            dist/${{ inputs.version }}/${{ matrix.platform }}/*.tar.gz
+            dist/${{ inputs.version }}/${{ matrix.platform }}/*.deb
+            dist/${{ inputs.version }}/${{ matrix.platform }}/*.zip
+            dist/${{ inputs.version }}/${{ matrix.platform }}/*.exe
+            dist/${{ inputs.version }}/${{ matrix.platform }}/*.dmg
+            dist/${{ inputs.version }}/${{ matrix.platform }}/SHA256SUMS
+          if-no-files-found: error

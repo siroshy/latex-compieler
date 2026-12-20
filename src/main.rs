@@ -38,9 +38,13 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next().unwrap_or_else(|| "--help".into());
     let build = match command.to_str() {
+        Some("--version" | "-V") => {
+            println!("latex-compiler {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some("--help" | "-h") => {
             println!(
-                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]"
+                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]\n  latex-compiler --version"
             );
             return Ok(());
         }

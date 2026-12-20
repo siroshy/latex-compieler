@@ -3,6 +3,23 @@ use std::io::Read;
 use std::process::Command;
 
 #[test]
+fn prints_compiler_version() {
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .arg("--version")
+        .output()
+        .expect("запуск компилятора");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        format!("latex-compiler {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn builds_both_formats_from_the_same_project() {
     let output = std::env::temp_dir().join(format!("latex-compiler-test-{}", std::process::id()));
     fs::create_dir(&output).expect("временная папка для результатов");
