@@ -142,6 +142,36 @@ python3 scripts/deploy.py --platform all
 используйте `--platform linux`, `--platform windows` или `--platform macos`.
 Каталог `dist/` исключён из Git.
 
+### Автоматический релиз при слиянии PR в `main`
+
+Workflow [`.github/workflows/release.yml`](.github/workflows/release.yml)
+запускается при слиянии pull request в `main` (`pull_request: closed`, только
+когда `merged == true`). Он:
+
+1. Проверяет, что `VERSION` совпадает с `Cargo.toml` и `Cargo.lock`, и что тег
+   `v<версия>` ещё не существует. При расхождении или уже существующем теге
+   сборка останавливается до запуска runner'ов.
+2. Собирает пакеты Linux, Windows и macOS через общий workflow
+   [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml).
+3. Публикует GitHub Release с тегом `v<версия>` и прикрепляет к нему пакеты
+   всех платформ и отдельные `SHA256SUMS-<платформа>`.
+
+Workflow должен находиться в ветке по умолчанию `main`, иначе GitHub не увидит
+его при событии слияния PR. Для локальной проверки сборки без публикации
+релиза остаётся ручной `deploy.yml`.
+
+Для подписи артефактов можно заранее задать секреты репозитория; если они не
+заданы, Windows-установщик собирается без Authenticode, а macOS использует
+ad-hoc подпись:
+
+- `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` — PFX-сертификат
+  в base64 и пароль для подписи exe и установщика через `signtool`;
+- `MACOS_CERTIFICATE_BASE64`, `MACOS_CERTIFICATE_PASSWORD`,
+  `MACOS_SIGN_IDENTITY` — сертификат Developer ID Application в base64, пароль
+  и имя identity для `codesign`;
+- `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID`, `MACOS_NOTARY_PASSWORD` —
+  учётные данные для `notarytool` и stapling при нотаризации macOS.
+
 ## Настройки проекта
 
 Полный пример находится в [examples/report/project.yaml](examples/report/project.yaml).
