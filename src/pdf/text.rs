@@ -9,7 +9,7 @@ use crate::Result;
 use crate::code::Color;
 use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
-use crate::math::Math;
+use crate::math::{Math, MatrixKind};
 use crate::model::Document;
 use cairo::Context;
 use pangocairo::{functions, pango};
@@ -423,7 +423,145 @@ impl Typesetter<'_> {
                 }
                 base
             }
+            Math::Matrix { kind, rows } => self.matrix_box(*kind, rows, style, size),
+            Math::Delimiter {
+                left,
+                right,
+                body,
+                auto,
+            } => {
+                let body = self.math_box(body, style, size);
+                self.delimited_box(
+                    left.as_deref(),
+                    right.as_deref(),
+                    body,
+                    style,
+                    size,
+                    *auto,
+                )
+            }
         }
+    }
+
+    /// Собирает многострочную матрицу, `cases` или `align` с выравниванием
+    /// столбцов и при необходимости обрамляет её разделителями.
+    fn matrix_box(
+        &self,
+        kind: MatrixKind,
+        rows: &[Vec<Math>],
+        style: &Style,
+        size: f64,
+    ) -> MathBox {
+        let cell_boxes = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| self.math_box(cell, style, size))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let columns = cell_boxes.iter().map(Vec::len).max().unwrap_or(0);
+        let mut column_widths = vec![0.0_f64; columns];
+        for row in &cell_boxes {
+            for (index, cell) in row.iter().enumerate() {
+                column_widths[index] = column_widths[index].max(cell.width);
+            }
+        }
+        let column_gap = size * 0.5;
+        let row_gap = size * 0.3;
+        let row_metrics = cell_boxes
+            .iter()
+            .map(|row| {
+                (
+                    row.iter()
+                        .map(|cell| cell.ascent)
+                        .fold(0.0, f64::max),
+                    row.iter()
+                        .map(|cell| cell.descent)
+                        .fold(0.0, f64::max),
+                )
+            })
+            .collect::<Vec<_>>();
+        let total_height = row_metrics
+            .iter()
+            .map(|(ascent, descent)| ascent + descent)
+            .sum::<f64>()
+            + row_gap * rows.len().saturating_sub(1) as f64;
+        let total_width = column_widths.iter().sum::<f64>()
+            + column_gap * columns.saturating_sub(1) as f64;
+        let mut top = -total_height / 2.0;
+        let mut result = MathBox::default();
+        for (row_index, row) in cell_boxes.iter().enumerate() {
+            let (ascent, descent) = row_metrics[row_index];
+            let baseline = top + ascent;
+            let mut x = 0.0;
+            for (column, &column_width) in column_widths.iter().enumerate() {
+                if let Some(cell) = row.get(column) {
+                    let offset = match kind {
+                        MatrixKind::Cases => 0.0,
+                        MatrixKind::Align | MatrixKind::Aligned if column % 2 == 0 => {
+                            column_width - cell.width
+                        }
+                        MatrixKind::Align | MatrixKind::Aligned => 0.0,
+                        _ => (column_width - cell.width) / 2.0,
+                    };
+                    result.add(cell.clone(), x + offset, baseline);
+                }
+                x += column_width + column_gap;
+            }
+            result.width = result.width.max(total_width);
+            top += ascent + descent + row_gap;
+        }
+        let (left, right) = kind.delimiters();
+        if left.is_some() || right.is_some() {
+            self.delimited_box(left, right, result, style, size, true)
+        } else {
+            result
+        }
+    }
+
+    /// Обрамляет готовый математический блок парными ограничителями.
+    ///
+    /// При автомасштабе размер глифа подбирается по высоте содержимого,
+    /// поэтому скобки растут вместе с дробями и матрицами. Без автомасштаба
+    /// используется обычный кегль формулы.
+    fn delimited_box(
+        &self,
+        left: Option<&str>,
+        right: Option<&str>,
+        body: MathBox,
+        style: &Style,
+        size: f64,
+        auto: bool,
+    ) -> MathBox {
+        if left.is_none() && right.is_none() {
+            return body;
+        }
+        let content_height = (body.ascent + body.descent).max(size);
+        let delimiter_size = if auto {
+            (content_height * 0.95).max(size)
+        } else {
+            size
+        };
+        let gap = size * 0.08;
+        let body_width = body.width;
+        let body_middle = (body.descent - body.ascent) / 2.0;
+        let mut result = MathBox::default();
+        let mut x = 0.0;
+        if let Some(symbol) = left {
+            let glyph = self.glyph(symbol, style, delimiter_size);
+            let glyph_middle = (glyph.descent - glyph.ascent) / 2.0;
+            let width = glyph.width;
+            result.add(glyph, x, body_middle - glyph_middle);
+            x += width + gap;
+        }
+        result.add(body, x, 0.0);
+        if let Some(symbol) = right {
+            let glyph = self.glyph(symbol, style, delimiter_size);
+            let glyph_middle = (glyph.descent - glyph.ascent) / 2.0;
+            result.add(glyph, x + body_width + gap, body_middle - glyph_middle);
+        }
+        result
     }
 }
 

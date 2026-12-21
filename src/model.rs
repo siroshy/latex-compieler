@@ -9,9 +9,9 @@ mod bibliography;
 
 use crate::Result;
 use crate::code::Token;
-use crate::config::{Project, ResolvedStyles};
+use crate::config::{EquationNumbering, Project, ResolvedStyles};
 use crate::markup::{self, Cell, Inline, List, ListEntry, SourceBlock};
-use crate::math::Math;
+use crate::math::{Math, MatrixKind};
 use image::{DynamicImage, ImageFormat, ImageReader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ pub enum BlockKind {
     Heading(Heading),
     Equation {
         math: Math,
-        target: Target,
+        targets: Vec<Target>,
     },
     Figure {
         image: DynamicImage,
@@ -147,7 +147,10 @@ impl Document {
         }
 
         // Сначала регистрируем все цели, в том числе из последующих файлов.
-        let mut assembly = Assembly::default();
+        let mut assembly = Assembly {
+            equation_numbering: project.numbering.equations,
+            ..Assembly::default()
+        };
         for entry in &project.files {
             let path = root.join(&entry.path);
             let blocks = markup::parse_file(&path, &mut definitions, &project.typography)?;
@@ -246,7 +249,9 @@ struct Assembly {
     blocks: Vec<Block>,
     references: BTreeMap<String, Target>,
     sections: [usize; 9],
+    equation_numbering: EquationNumbering,
     equations: usize,
+    section_equations: usize,
     figures: usize,
     tables: usize,
     listings: usize,
@@ -303,6 +308,9 @@ impl Assembly {
                     }
                     self.sections[index] += 1;
                     self.sections[index + 1..].fill(0);
+                    if index == 0 {
+                        self.section_equations = 0;
+                    }
                     let number = self.sections[..=index]
                         .iter()
                         .map(usize::to_string)
@@ -319,11 +327,21 @@ impl Assembly {
                     target,
                 })
             }
-            SourceBlock::Equation { math, label } => {
-                self.equations += 1;
-                let target =
-                    self.target(TargetKind::Equation, self.equations.to_string(), label)?;
-                BlockKind::Equation { math, target }
+            SourceBlock::Equation { math, labels } => {
+                let row_count = match &math {
+                    Math::Matrix {
+                        kind: MatrixKind::Align,
+                        rows,
+                    } => rows.len(),
+                    _ => 1,
+                };
+                let mut targets = Vec::with_capacity(row_count);
+                for index in 0..row_count {
+                    let value = self.next_equation_number();
+                    let label = labels.get(index).cloned().flatten();
+                    targets.push(self.target(TargetKind::Equation, value, label)?);
+                }
+                BlockKind::Equation { math, targets }
             }
             SourceBlock::Figure {
                 path,
@@ -378,6 +396,18 @@ impl Assembly {
             SourceBlock::Bibliography => BlockKind::Bibliography,
             SourceBlock::PageBreak => BlockKind::PageBreak,
         })
+    }
+
+    /// Назначает следующий номер формулы с учётом настройки нумерации.
+    fn next_equation_number(&mut self) -> String {
+        self.equations += 1;
+        match self.equation_numbering {
+            EquationNumbering::Continuous => self.equations.to_string(),
+            EquationNumbering::Section => {
+                self.section_equations += 1;
+                format!("{}.{}", self.sections[0], self.section_equations)
+            }
+        }
     }
 
     /// Выделяет идентификатор и при наличии метки регистрирует цель.

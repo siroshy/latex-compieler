@@ -32,6 +32,23 @@ pub struct Project {
     pub bibliography: Option<PathBuf>,
     pub typography: Typography,
     pub metadata: DocumentMetadata,
+    pub numbering: Numbering,
+}
+
+/// Правила нумерации объектов документа.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Numbering {
+    pub equations: EquationNumbering,
+}
+
+/// Способ нумерации формул: сквозной или по текущему разделу.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EquationNumbering {
+    #[default]
+    Continuous,
+    Section,
 }
 
 /// Свойства документа для PDF и `core.xml` DOCX.
@@ -92,6 +109,8 @@ struct Manifest {
     metadata: MetadataInput,
     #[serde(default)]
     variables: BTreeMap<String, VariableValue>,
+    #[serde(default)]
+    numbering: Numbering,
 }
 
 /// Скалярное значение переменной проекта.
@@ -460,6 +479,7 @@ impl Project {
             bibliography: manifest.bibliography,
             typography: manifest.typography,
             metadata,
+            numbering: manifest.numbering,
         })
     }
 

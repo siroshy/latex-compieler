@@ -59,7 +59,7 @@ pub enum SourceBlock {
     },
     Equation {
         math: Math,
-        label: Option<String>,
+        labels: Vec<Option<String>>,
     },
     Figure {
         path: PathBuf,
@@ -189,6 +189,7 @@ impl Parser<'_> {
                 control(&mut tail)?;
                 match group(&mut tail)? {
                     "equation" => self.equation(tail)?,
+                    "align" => self.align(tail)?,
                     "table" => self.table(tail)?,
                     "code" => self.code(tail)?,
                     "itemize" => SourceBlock::List(self.list(ListKind::Itemize, tail)?),
@@ -323,6 +324,32 @@ impl Parser<'_> {
         Err("не закрыто окружение equation".into())
     }
 
+    /// Собирает многострочное окружение `align` и метки его строк.
+    ///
+    /// Строки соединяются пробелами, а разделители `\\` и `&` сохраняются
+    /// для математического парсера. Метки извлекаются по строкам в том же
+    /// порядке, чтобы модель назначила каждой строке отдельный номер.
+    fn align(&mut self, tail: &str) -> Result<SourceBlock> {
+        let mut expression = tail.trim().to_owned();
+        for line in &self.lines[self.current..] {
+            self.current += 1;
+            if !expression.is_empty() && !line.text.trim().is_empty() {
+                expression.push(' ');
+            }
+            if let Some((before, after)) = line.text.split_once(r"\end{align}") {
+                if !expression.is_empty() && !before.trim().is_empty() {
+                    expression.push(' ');
+                }
+                expression.push_str(before);
+                require_empty(after)?;
+                let (math, labels) = math::parse_align_environment(&expression)?;
+                return Ok(SourceBlock::Equation { math, labels });
+            }
+            expression.push_str(line.text.trim());
+        }
+        Err("не закрыто окружение align".into())
+    }
+
     /// Читает подпись, метку и прямоугольную таблицу, по одной строке на ряд.
     ///
     /// Первая непустая строка задаёт число ячеек. Пустые строки пропускаются,
@@ -382,7 +409,7 @@ fn parse_equation(expression: &str) -> Result<SourceBlock> {
     };
     Ok(SourceBlock::Equation {
         math: math::parse(&math)?,
-        label,
+        labels: vec![label],
     })
 }
 

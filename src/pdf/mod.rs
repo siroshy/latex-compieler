@@ -11,6 +11,7 @@ mod text;
 use crate::Result;
 use crate::code::Token;
 use crate::config::{Align, Style, pt};
+use crate::math::{Math, MatrixKind};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
 use cairo::{Context, Format, ImageSurface, PdfMetadata, PdfOutline, PdfSurface};
@@ -537,33 +538,8 @@ impl<'a> Layout<'a> {
             }
             BlockKind::Bibliography => self.bibliography_entries()?,
             BlockKind::List(list) => self.list(list)?,
-            BlockKind::Equation { math, target } => {
-                let mut style = doc.styles.caption.clone();
-                style.first_line_mm = 0.0;
-                style.align = Align::Right;
-                let number = format!("({})", target.value);
-                let gutter =
-                    (style.size_pt * (2.0 + number.len() as f64 * 0.6)).min(self.width * 0.32);
-                let size = self.width - gutter * 2.0;
-                let mut formula = self.text.formula(math, &doc.styles.body);
-                formula.fit(size);
-                let number = self.text.layout(Text::plain(&number), &style, self.width)?;
-                let height = formula.height().max(number.lines[0].height);
-                let spacing = 6.0;
-                self.ensure(height + spacing * 2.0, 0.0)?;
-                self.destination(target.bookmark());
-                self.page_mut().y += spacing;
-                let y = self.page().y;
-                let x = self.left + (self.width - formula.width()) / 2.0;
-                let baseline = y + formula.ascent() + (height - formula.height()) / 2.0;
-                self.page_mut()
-                    .objects
-                    .push(Draw::Formula(formula, x, baseline));
-                let line = number.lines.into_iter().next().expect("одна строка номера");
-                let x = self.left;
-                let dy = (height - line.height) / 2.0;
-                self.page_mut().objects.push(Draw::Line(line, x, y + dy));
-                self.page_mut().y = y + height + spacing;
+            BlockKind::Equation { math, targets } => {
+                self.equation(math, targets)?;
             }
             BlockKind::Figure {
                 image,
@@ -606,6 +582,154 @@ impl<'a> Layout<'a> {
             } => {
                 self.code(tokens, caption, target)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Размещает одиночную формулу или многострочный `align` с номерами строк.
+    fn equation(&mut self, math: &Math, targets: &[Target]) -> Result<()> {
+        if let Math::Matrix {
+            kind: MatrixKind::Align,
+            rows,
+        } = math
+            && targets.len() > 1
+            && rows.len() == targets.len()
+        {
+            return self.aligned_equation(rows, targets);
+        }
+        let target = targets.first().ok_or("у формулы отсутствует цель ссылки")?;
+        let doc = self.text.document;
+        let mut style = doc.styles.caption.clone();
+        style.first_line_mm = 0.0;
+        style.align = Align::Right;
+        let number = format!("({})", target.value);
+        let gutter = (style.size_pt * (2.0 + number.len() as f64 * 0.6)).min(self.width * 0.32);
+        let size = self.width - gutter * 2.0;
+        let mut formula = self.text.formula(math, &doc.styles.body);
+        formula.fit(size);
+        let number = self.text.layout(Text::plain(&number), &style, self.width)?;
+        let height = formula.height().max(number.lines[0].height);
+        let spacing = 6.0;
+        self.ensure(height + spacing * 2.0, 0.0)?;
+        self.destination(target.bookmark());
+        self.page_mut().y += spacing;
+        let y = self.page().y;
+        let x = self.left + (self.width - formula.width()) / 2.0;
+        let baseline = y + formula.ascent() + (height - formula.height()) / 2.0;
+        self.page_mut()
+            .objects
+            .push(Draw::Formula(formula, x, baseline));
+        let line = number.lines.into_iter().next().expect("одна строка номера");
+        let x = self.left;
+        let dy = (height - line.height) / 2.0;
+        self.page_mut().objects.push(Draw::Line(line, x, y + dy));
+        self.page_mut().y = y + height + spacing;
+        Ok(())
+    }
+
+    /// Размещает строки `align` с общими ширинами столбцов и номером у каждой.
+    ///
+    /// Столбцы с чётным индексом прижимаются вправо, с нечётным — влево, как
+    /// в паре выравниваний `&=`. При нехватке ширины вся конструкция строки
+    /// равномерно уменьшается, а при нехватке высоты переносится на новую
+    /// страницу без разрыва отдельной строки.
+    fn aligned_equation(&mut self, rows: &[Vec<Math>], targets: &[Target]) -> Result<()> {
+        let doc = self.text.document;
+        let mut number_style = doc.styles.caption.clone();
+        number_style.first_line_mm = 0.0;
+        number_style.align = Align::Right;
+        let max_number_len = targets
+            .iter()
+            .map(|target| target.value.len())
+            .max()
+            .unwrap_or(1);
+        let gutter =
+            (number_style.size_pt * (2.0 + max_number_len as f64 * 0.6)).min(self.width * 0.32);
+        let formula_width = self.width - gutter * 2.0;
+        let column_gap = doc.styles.body.size_pt * 0.6;
+        let mut prepared = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| {
+                        let mut formula = self.text.formula(cell, &doc.styles.body);
+                        formula.fit(formula_width);
+                        formula
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let columns = prepared.iter().map(Vec::len).max().unwrap_or(0);
+        let gap_total = column_gap * columns.saturating_sub(1) as f64;
+        let mut column_widths = vec![0.0_f64; columns];
+        for row in &prepared {
+            for (index, formula) in row.iter().enumerate() {
+                column_widths[index] = column_widths[index].max(formula.width());
+            }
+        }
+        let natural_width = column_widths.iter().sum::<f64>() + gap_total;
+        if natural_width > formula_width && natural_width > 0.0 {
+            let scale = formula_width / natural_width;
+            for row in &mut prepared {
+                for formula in row {
+                    let width = formula.width();
+                    formula.fit(width * scale);
+                }
+            }
+            column_widths.fill(0.0);
+            for row in &prepared {
+                for (index, formula) in row.iter().enumerate() {
+                    column_widths[index] = column_widths[index].max(formula.width());
+                }
+            }
+        }
+        let total_width = column_widths.iter().sum::<f64>() + gap_total;
+        let spacing = 6.0;
+        for (index, target) in targets.iter().enumerate() {
+            let Some(formulas) = prepared.get(index) else {
+                break;
+            };
+            let max_ascent = formulas
+                .iter()
+                .map(Formula::ascent)
+                .fold(0.0, f64::max);
+            let max_descent = formulas
+                .iter()
+                .map(|formula| formula.height() - formula.ascent())
+                .fold(0.0, f64::max);
+            let height = max_ascent + max_descent;
+            self.ensure(height + spacing * 2.0, 0.0)?;
+            self.destination(target.bookmark());
+            self.page_mut().y += spacing;
+            let y = self.page().y;
+            let baseline = y + max_ascent;
+            let mut x = self.left + (self.width - total_width) / 2.0;
+            for (column, &column_width) in column_widths.iter().enumerate() {
+                if let Some(formula) = formulas.get(column) {
+                    let offset = if column % 2 == 0 {
+                        (column_width - formula.width()).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    self.page_mut().objects.push(Draw::Formula(
+                        formula.clone(),
+                        x + offset,
+                        baseline,
+                    ));
+                }
+                x += column_width + column_gap;
+            }
+            let number = format!("({})", target.value);
+            let paragraph =
+                self.text
+                    .layout(Text::plain(&number), &number_style, self.width)?;
+            let line = paragraph.lines.into_iter().next().expect("одна строка номера");
+            let dy = (height - line.height) / 2.0;
+            let left = self.left;
+            self.page_mut()
+                .objects
+                .push(Draw::Line(line, left, y + dy));
+            self.page_mut().y = y + height + spacing;
         }
         Ok(())
     }

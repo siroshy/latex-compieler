@@ -12,7 +12,7 @@ use crate::Result;
 use crate::code::{Color, Token};
 use crate::config::{Align, Style, pt};
 use crate::markup::Inline;
-use crate::math::Math;
+use crate::math::{Math, MatrixKind};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
 use image::ImageFormat;
@@ -137,14 +137,34 @@ impl Word<'_> {
                     self.list(&mut out, list, new_page);
                     new_page = false;
                 }
-                BlockKind::Equation { math, target } => {
-                    let breaks = if new_page { "<w:pageBreakBefore/>" } else { "" };
+                BlockKind::Equation { math, targets } => {
                     let center = twips(self.page_width / 2.0);
                     let right = twips(self.page_width);
-                    let number = anchor(target, &sequence(target, "Уравнение"));
-                    let formula = equation(math);
-                    write!(out, r#"<w:p><w:pPr><w:pStyle w:val="Equation"/>{breaks}<w:tabs><w:tab w:val="center" w:pos="{center}"/><w:tab w:val="right" w:pos="{right}"/></w:tabs></w:pPr><w:r><w:tab/></w:r>{formula}<w:r><w:tab/></w:r>{}{number}{}</w:p>"#, run("(", ""), run(")", "")).unwrap();
-                    new_page = false;
+                    if let Math::Matrix {
+                        kind: MatrixKind::Align,
+                        rows,
+                    } = math
+                        && rows.len() > 1
+                        && targets.len() == rows.len()
+                    {
+                        for (row, target) in rows.iter().zip(targets) {
+                            let breaks = if new_page {
+                                "<w:pageBreakBefore/>"
+                            } else {
+                                ""
+                            };
+                            let number = anchor(target, &sequence(target, "Уравнение"));
+                            let formula = equation_row(row);
+                            write!(out, r#"<w:p><w:pPr><w:pStyle w:val="Equation"/>{breaks}<w:tabs><w:tab w:val="center" w:pos="{center}"/><w:tab w:val="right" w:pos="{right}"/></w:tabs></w:pPr><w:r><w:tab/></w:r>{formula}<w:r><w:tab/></w:r>{}{number}{}</w:p>"#, run("(", ""), run(")", "")).unwrap();
+                            new_page = false;
+                        }
+                    } else if let Some(target) = targets.first() {
+                        let breaks = if new_page { "<w:pageBreakBefore/>" } else { "" };
+                        let number = anchor(target, &sequence(target, "Уравнение"));
+                        let formula = equation(math);
+                        write!(out, r#"<w:p><w:pPr><w:pStyle w:val="Equation"/>{breaks}<w:tabs><w:tab w:val="center" w:pos="{center}"/><w:tab w:val="right" w:pos="{right}"/></w:tabs></w:pPr><w:r><w:tab/></w:r>{formula}<w:r><w:tab/></w:r>{}{number}{}</w:p>"#, run("(", ""), run(")", "")).unwrap();
+                        new_page = false;
+                    }
                 }
                 BlockKind::Figure {
                     image,
@@ -1197,6 +1217,44 @@ fn equation(math: &Math) -> String {
     out
 }
 
+/// Формирует OMML-формулу одной строки `align` из её ячеек.
+fn equation_row(cells: &[Math]) -> String {
+    let mut out = "<m:oMath>".to_owned();
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            out.push_str(r#"<m:r><m:t xml:space="preserve"> </m:t></m:r>"#);
+        }
+        math_xml(&mut out, cell);
+    }
+    out.push_str("</m:oMath>");
+    out
+}
+
+/// Строит OMML-матрицу из строк и столбцов.
+fn matrix_xml(rows: &[Vec<Math>]) -> String {
+    let mut out = "<m:m>".to_owned();
+    for row in rows {
+        out.push_str("<m:mr>");
+        for cell in row {
+            out.push_str("<m:e>");
+            math_xml(&mut out, cell);
+            out.push_str("</m:e>");
+        }
+        out.push_str("</m:mr>");
+    }
+    out.push_str("</m:m>");
+    out
+}
+
+/// Оборачивает OMML-выражение штатным разделителем Word.
+fn delimited_xml(left: Option<&str>, right: Option<&str>, inner: &str) -> String {
+    format!(
+        r#"<m:d><m:dPr><m:begChr m:val="{}"/><m:endChr m:val="{}"/></m:dPr><m:e>{inner}</m:e></m:d>"#,
+        xml(left.unwrap_or("")),
+        xml(right.unwrap_or(""))
+    )
+}
+
 /// Рекурсивно переводит математические узлы в редактируемые элементы Word.
 fn math_xml(out: &mut String, math: &Math) {
     match math {
@@ -1243,6 +1301,36 @@ fn math_xml(out: &mut String, math: &Math) {
                 out.push_str("</m:sup>");
             }
             write!(out, "</m:{tag}>").unwrap();
+        }
+        Math::Matrix { kind, rows } => {
+            if matches!(kind, MatrixKind::Align | MatrixKind::Aligned) {
+                out.push_str("<m:eqArr>");
+                for row in rows {
+                    out.push_str("<m:e>");
+                    for (index, cell) in row.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(r#"<m:r><m:t xml:space="preserve"> </m:t></m:r>"#);
+                        }
+                        math_xml(out, cell);
+                    }
+                    out.push_str("</m:e>");
+                }
+                out.push_str("</m:eqArr>");
+            } else {
+                let inner = matrix_xml(rows);
+                let (left, right) = kind.delimiters();
+                match (left, right) {
+                    (None, None) => out.push_str(&inner),
+                    _ => out.push_str(&delimited_xml(left, right, &inner)),
+                }
+            }
+        }
+        Math::Delimiter {
+            left, right, body, ..
+        } => {
+            let mut inner = String::new();
+            math_xml(&mut inner, body);
+            out.push_str(&delimited_xml(left.as_deref(), right.as_deref(), &inner));
         }
     }
 }
