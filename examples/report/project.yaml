@@ -22,6 +22,12 @@ typography:
   dashes: true
   quotes: true
   non_breaking_spaces: true
+numbering:
+  equations: section
+  pages:
+    title: hidden
+    contents: roman
+    main: arabic
 variables:
   supervisor: И. И. Иванов
   executor: П. П. Петров
@@ -31,6 +37,9 @@ files:
   - path: methods.tex
   - path: measurements.tex
     level: 2
+  - path: wide.tex
+  - path: lists.tex
+  - path: appendix.tex
 styles:
   math_font: DejaVu Math TeX Gyre
   body:
@@ -43,6 +52,12 @@ styles:
   table:
     font: Liberation Serif
     size_pt: 12
+  source:
+    font: Liberation Serif
+    size_pt: 12
+    line_spacing: 1
+    first_line_mm: 0
+    align: left
 style_files:
   - styles.yaml
 code_style: code_style.yaml

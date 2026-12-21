@@ -1,16 +1,70 @@
 \section{Измерения}\label{sec:measurements}
 В разделе~\ref{sec:methods} описано вычисление значения $m$.
 Повторное измерение дало $x_2=5$\footnote{Все значения приведены в условных единицах.}.
+Обработка "сырых" данных --- обязательный этап; масса образца составляет 5 кг.
 
-\begin{table}{Исходные значения}{tab:samples}
+\begin{table}{Исходные значения\label{tab:samples}}[widths=45mm,1; align=left,right]
 Измерение & Значение \\
 Первое & $x_1=3$ \\
 Второе & $x_2=5$ \\
 \end{table}
+\source{Данные лабораторных измерений.}
 
-\figure{measurements.png}{Сравнение результатов}{fig:samples}
+В таблице~\ref{tab:samples} на странице~\pageref{tab:samples} приведены
+исходные значения. Сводные показатели объединены в таблице~\ref{tab:merged};
+см.~\autoref{tab:merged}.
+
+\begin{table}{Сводные показатели\label{tab:merged}}[widths=1,1,1; align=left,center,right]
+\multicolumn{2}{l}{Показатель} & Значение \\
+\multirow{2}{*}{Серия} & Первая & $x_1=3$ \\
+ & Вторая & $x_2=5$ \\
+\end{table}
+\source{Сводная обработка серий измерений.}
+
+Матричная запись коэффициентов:
+\begin{equation}
+  A = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}\label{eq:matrix}
+\end{equation}
+
+Единичная матрица в квадратных скобках:
+\begin{equation}
+  I = \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}\label{eq:identity}
+\end{equation}
+
+Ограничители с автоподбором размера:
+\begin{equation}
+  \left( \frac{x_1 + x_2}{2} \right)^2 = \frac{(x_1 + x_2)^2}{4}\label{eq:delimiters}
+\end{equation}
+
+Кусочная функция в окружении cases:
+\begin{equation}
+  f(x) = \begin{cases} x, & x \ge 0, \\ -x, & x < 0 \end{cases}\label{eq:cases}
+\end{equation}
+
+Выровненная система в align:
+\begin{align}
+  u &= x_1 + x_2 \label{eq:align1} \\
+  v &= x_2 - x_1 \label{eq:align2}
+\end{align}
+
+Многострочная формула в aligned:
+\begin{equation}
+  \begin{aligned}
+    p &= x_1 + 1 \\
+    q &= x_2 + 1
+  \end{aligned}\label{eq:aligned}
+\end{equation}
+
+Формулы~\ref{eq:matrix}, \ref{eq:align1} и~\ref{eq:aligned} показывают,
+что матрицы и align нумеруются по разделам. Ограничители и cases
+оформлены в~\ref{eq:delimiters} и~\ref{eq:cases}. См. также~\autoref{sec:methods},
+\autoref{fig:samples} и~\autoref{lst:average}; страница рисунка~--- \pageref{fig:samples}.
+
+\figure{measurements.png}{Сравнение результатов\label{fig:samples}}[width=90mm]
+\source{Результаты сравнения двух измерений.}
+
+\figure{diagram.svg}{Схема обработки данных\label{fig:diagram}}[width=120mm]
+\source{Схема подготовлена автором.}
 
 На рисунке~\ref{fig:samples} показано, что второй результат больше первого.
-
-\structsection{Заключение}
-Среднее значение равно $4$.
+Схема обработки данных приведена на рисунке~\ref{fig:diagram} (\autoref{fig:diagram}).
