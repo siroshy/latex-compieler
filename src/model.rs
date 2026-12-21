@@ -10,7 +10,7 @@ mod bibliography;
 use crate::Result;
 use crate::code::Token;
 use crate::config::{Project, ResolvedStyles};
-use crate::markup::{self, Cell, Inline, List, SourceBlock};
+use crate::markup::{self, Cell, Inline, List, ListEntry, SourceBlock};
 use crate::math::Math;
 use image::{DynamicImage, ImageFormat, ImageReader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -430,11 +430,7 @@ impl Validation<'_> {
     fn block(&mut self, block: &mut BlockKind) -> Result<()> {
         match block {
             BlockKind::Paragraph { text, .. } => self.inlines(text)?,
-            BlockKind::List(list) => {
-                for text in list.items.iter_mut().flat_map(|item| &mut item.paragraphs) {
-                    self.inlines(text)?;
-                }
-            }
+            BlockKind::List(list) => self.list(list)?,
             BlockKind::Figure { caption, .. } => self.inlines(caption)?,
             BlockKind::Table { rows, caption, .. } => {
                 self.inlines(caption)?;
@@ -455,6 +451,19 @@ impl Validation<'_> {
                 self.bibliography_in_source = true;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Обходит абзацы и вложенные списки, проверяя все текстовые узлы.
+    fn list(&mut self, list: &mut List) -> Result<()> {
+        for item in &mut list.items {
+            for entry in &mut item.entries {
+                match entry {
+                    ListEntry::Paragraph(text) => self.inlines(text)?,
+                    ListEntry::List(nested) => self.list(nested)?,
+                }
+            }
         }
         Ok(())
     }

@@ -2,14 +2,14 @@
 
 use super::{HEADING_NUMBERING_ID, Word, twips, write_numbering_properties, xml};
 use crate::config::{LIST_INDENT_MM, pt};
-use crate::markup::{BULLET, List, ListKind};
+use crate::markup::{BULLET, List, ListEntry, ListKind};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// Одноуровневая нумерация с десятичным номером или фиксированным маркером.
+/// Схема нумерации одного уровня списка с десятичным номером или маркером.
 pub(super) enum ListNumbering {
-    Decimal,
-    Bullet(String),
+    Decimal { level: usize },
+    Bullet { label: String, level: usize },
 }
 
 /// Выбирает идентификатор списка после зарезервированного номера заголовков.
@@ -18,18 +18,40 @@ pub(super) fn numbering_id(index: usize) -> usize {
 }
 
 impl ListNumbering {
-    /// Выводит одноуровневую схему с висячим отступом и позицией табуляции.
+    /// Выводит схему уровней до используемого включительно с висячим отступом.
+    ///
+    /// Для верхнего списка сохраняется одноуровневая схема. Вложенному списку
+    /// нужны определения всех предыдущих уровней, чтобы Word принял `ilvl`
+    /// и отсчитывал номер на нужном уровне.
     pub(super) fn write_definition(&self, out: &mut String, id: usize) {
-        let (format, label) = match self {
-            Self::Decimal => ("decimal", "%1.".to_owned()),
-            Self::Bullet(label) => ("bullet", xml(label)),
+        let (format, label, max_level) = match self {
+            Self::Decimal { level } => ("decimal", None, *level),
+            Self::Bullet { label, level } => ("bullet", Some(label.as_str()), *level),
         };
-        let indent = twips(pt(LIST_INDENT_MM));
+        let kind = if max_level == 0 {
+            "singleLevel"
+        } else {
+            "multilevel"
+        };
+        let unit = twips(pt(LIST_INDENT_MM));
         write!(
             out,
-            r#"<w:abstractNum w:abstractNumId="{id}"><w:multiLevelType w:val="singleLevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{format}"/><w:suff w:val="tab"/><w:lvlText w:val="{label}"/><w:lvlJc w:val="left"/><w:pPr><w:tabs><w:tab w:val="num" w:pos="{indent}"/></w:tabs><w:ind w:left="{indent}" w:hanging="{indent}"/></w:pPr></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="{id}"><w:multiLevelType w:val="{kind}"/>"#,
         )
         .unwrap();
+        for ilvl in 0..=max_level {
+            let lvl_text = label.map_or_else(
+                || format!("%{}.", ilvl + 1),
+                |label| xml(label).to_owned(),
+            );
+            let indent = unit * (ilvl as i64 + 1);
+            write!(
+                out,
+                r#"<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="{format}"/><w:suff w:val="tab"/><w:lvlText w:val="{lvl_text}"/><w:lvlJc w:val="left"/><w:pPr><w:tabs><w:tab w:val="num" w:pos="{indent}"/></w:tabs><w:ind w:left="{indent}" w:hanging="{unit}"/></w:pPr></w:lvl>"#,
+            )
+            .unwrap();
+        }
+        out.push_str("</w:abstractNum>");
     }
 }
 
@@ -39,9 +61,15 @@ impl Word<'_> {
     /// Для каждого окружения нумерованного списка создаётся отдельный
     /// экземпляр, поэтому счёт начинается с единицы. Пункты с явными
     /// метками имеют собственную схему маркера и не расходуют номера.
-    /// У абзацев продолжения сохраняется отступ текста пункта.
-    pub(super) fn list(&mut self, out: &mut String, list: &List, mut new_page: bool) {
-        let indent = twips(pt(LIST_INDENT_MM));
+    /// Вложенные списки получают более глубокий уровень и увеличенный отступ.
+    pub(super) fn list(&mut self, out: &mut String, list: &List, new_page: bool) {
+        self.list_level(out, list, new_page, 0);
+    }
+
+    /// Записывает список указанного уровня вложенности.
+    fn list_level(&mut self, out: &mut String, list: &List, mut new_page: bool, level: usize) {
+        let unit = twips(pt(LIST_INDENT_MM));
+        let indent = unit * (level as i64 + 1);
         let mut decimal_id = None;
         let mut bullet_ids = BTreeMap::new();
         for item in &list.items {
@@ -52,28 +80,48 @@ impl Word<'_> {
             // Пункты с явной меткой не расходуют номера. У каждого
             // окружения enumerate свой экземпляр с начальным номером 1.
             let id = if let Some(label) = label {
-                *bullet_ids.entry(label).or_insert_with(|| {
-                    self.add_list_numbering(ListNumbering::Bullet(label.to_owned()))
+                *bullet_ids.entry(label.to_owned()).or_insert_with(|| {
+                    self.add_list_numbering(ListNumbering::Bullet {
+                        label: label.to_owned(),
+                        level,
+                    })
                 })
             } else {
-                *decimal_id.get_or_insert_with(|| self.add_list_numbering(ListNumbering::Decimal))
+                *decimal_id.get_or_insert_with(|| {
+                    self.add_list_numbering(ListNumbering::Decimal { level })
+                })
             };
 
-            for (index, text) in item.paragraphs.iter().enumerate() {
-                let content = self.inlines(text, false, false);
-                out.push_str(r#"<w:p><w:pPr><w:pStyle w:val="Normal"/>"#);
-                if new_page {
-                    out.push_str("<w:pageBreakBefore/>");
-                    new_page = false;
+            let mut marker = true;
+            for entry in &item.entries {
+                match entry {
+                    ListEntry::Paragraph(text) => {
+                        let content = self.inlines(text, false, false);
+                        out.push_str(r#"<w:p><w:pPr><w:pStyle w:val="Normal"/>"#);
+                        if new_page {
+                            out.push_str("<w:pageBreakBefore/>");
+                            new_page = false;
+                        }
+                        if marker {
+                            write_numbering_properties(out, id, level as u8);
+                            marker = false;
+                            // Явный отступ перекрывает отступ первой строки стиля Normal.
+                            write!(
+                                out,
+                                r#"<w:ind w:left="{indent}" w:hanging="{unit}"/>"#
+                            )
+                            .unwrap();
+                        } else {
+                            write!(out, r#"<w:ind w:left="{indent}" w:firstLine="0"/>"#)
+                                .unwrap();
+                        }
+                        write!(out, "</w:pPr>{content}</w:p>").unwrap();
+                    }
+                    ListEntry::List(nested) => {
+                        let nested_new_page = std::mem::replace(&mut new_page, false);
+                        self.list_level(out, nested, nested_new_page, level + 1);
+                    }
                 }
-                if index == 0 {
-                    write_numbering_properties(out, id, 0);
-                    // Явный отступ перекрывает отступ первой строки стиля Normal.
-                    write!(out, r#"<w:ind w:left="{indent}" w:hanging="{indent}"/>"#).unwrap();
-                } else {
-                    write!(out, r#"<w:ind w:left="{indent}" w:firstLine="0"/>"#).unwrap();
-                }
-                write!(out, "</w:pPr>{content}</w:p>").unwrap();
             }
         }
     }

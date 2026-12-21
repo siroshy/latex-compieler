@@ -11,7 +11,7 @@ mod lists;
 pub use definitions::Definitions;
 use definitions::SourceLine;
 
-pub use lists::{BULLET, List, ListKind};
+pub use lists::{BULLET, List, ListEntry, ListKind};
 
 use crate::Result;
 use crate::config::valid_key;
