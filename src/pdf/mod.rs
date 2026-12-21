@@ -69,7 +69,94 @@ pub fn page_numbers(document: &Document) -> Result<BTreeMap<String, usize>> {
     let context = Context::new(&surface)?;
     let mut layout = Layout::new(document, &context);
     layout.assemble()?;
-    Ok(layout.destinations)
+    let numbering = layout.page_numbering();
+    let mut result = BTreeMap::new();
+    for (name, page_index) in &layout.destinations {
+        let info = numbering
+            .get(page_index.saturating_sub(1))
+            .ok_or("цель ссылки указывает на несуществующую страницу")?;
+        let value = if info.number > 0 {
+            info.number
+        } else {
+            *page_index
+        };
+        result.insert(name.clone(), value);
+    }
+    Ok(result)
+}
+
+/// Назначение страницы для выбора стиля нумерации.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageRole {
+    Title,
+    Contents,
+    Main,
+}
+
+/// Геометрия одной страницы, сохраняемая вместе с её объектами.
+#[derive(Clone)]
+struct PageGeometry {
+    left: f64,
+    width: f64,
+    top: f64,
+    bottom: f64,
+    page_width: f64,
+    page_height: f64,
+}
+
+/// Отображаемый номер страницы и его числовое значение для оглавления.
+struct PageNumber {
+    label: Option<String>,
+    number: usize,
+}
+
+/// Вычисляет геометрию текста для портретной или альбомной страницы.
+fn page_geometry(page: &crate::config::Page, landscape: bool) -> PageGeometry {
+    let (mut width_mm, mut height_mm) = page.format.dimensions_mm();
+    if landscape {
+        std::mem::swap(&mut width_mm, &mut height_mm);
+    }
+    let margins = &page.margins_mm;
+    PageGeometry {
+        left: pt(margins.left),
+        width: pt(width_mm - margins.left - margins.right),
+        top: pt(margins.top),
+        bottom: pt(height_mm - margins.bottom),
+        page_width: pt(width_mm),
+        page_height: pt(height_mm),
+    }
+}
+
+/// Переводит номер страницы в прописную римскую запись.
+fn roman_number(value: usize) -> String {
+    const NUMERALS: &[(usize, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut value = value;
+    let mut result = String::new();
+    for &(amount, symbol) in NUMERALS {
+        while value >= amount {
+            result.push_str(symbol);
+            value -= amount;
+        }
+    }
+    if result.is_empty() {
+        "0".to_owned()
+    } else {
+        result
+    }
 }
 
 /// Состояние вёрстки с геометрией страницы и номерами страниц для целей ссылок.
@@ -81,7 +168,10 @@ struct Layout<'a> {
     width: f64,
     top: f64,
     bottom: f64,
+    page_width: f64,
     page_height: f64,
+    landscape: bool,
+    role: PageRole,
 }
 
 /// План одной страницы с текущей вертикальной позицией и накопленными сносками.
@@ -93,6 +183,8 @@ struct Page {
     objects: Vec<Draw>,
     notes: Vec<Paragraph>,
     note_height: f64,
+    role: PageRole,
+    geometry: PageGeometry,
 }
 
 /// Элемент итоговой отрисовки или отложенная подстановка номера в оглавление.
@@ -137,12 +229,14 @@ struct PreparedTableCell {
 
 impl Page {
     /// Создаёт пустую страницу с курсором на верхней границе текста.
-    fn new(top: f64) -> Self {
+    fn new(geometry: PageGeometry, role: PageRole) -> Self {
         Self {
-            y: top,
+            y: geometry.top,
             objects: Vec::new(),
             notes: Vec::new(),
             note_height: 0.0,
+            role,
+            geometry,
         }
     }
 }
@@ -150,19 +244,69 @@ impl Page {
 impl<'a> Layout<'a> {
     /// Переводит геометрию из манифеста в пункты и создаёт первую страницу.
     fn new(document: &'a Document, context: &'a Context) -> Self {
-        let page = &document.project.page;
-        let (width, height) = page.format.dimensions_mm();
-        let top = pt(page.margins_mm.top);
+        let geometry = page_geometry(&document.project.page, false);
         Self {
             text: Typesetter { context, document },
-            pages: vec![Page::new(top)],
+            pages: vec![Page::new(geometry.clone(), PageRole::Main)],
             destinations: BTreeMap::new(),
-            left: pt(page.margins_mm.left),
-            width: pt(width - page.margins_mm.left - page.margins_mm.right),
-            top,
-            bottom: pt(height - page.margins_mm.bottom),
-            page_height: pt(height),
+            left: geometry.left,
+            width: geometry.width,
+            top: geometry.top,
+            bottom: geometry.bottom,
+            page_width: geometry.page_width,
+            page_height: geometry.page_height,
+            landscape: false,
+            role: PageRole::Main,
         }
+    }
+
+    /// Возвращает геометрию текущего раздела для новой страницы.
+    fn current_geometry(&self) -> PageGeometry {
+        PageGeometry {
+            left: self.left,
+            width: self.width,
+            top: self.top,
+            bottom: self.bottom,
+            page_width: self.page_width,
+            page_height: self.page_height,
+        }
+    }
+
+    /// Назначает роль текущей страницы и открывает следующую при необходимости.
+    fn start_page(&mut self, role: PageRole) {
+        self.role = role;
+        let geometry = self.current_geometry();
+        if !self.page().objects.is_empty() || !self.page().notes.is_empty() {
+            self.pages.push(Page::new(geometry, role));
+        } else if let Some(page) = self.pages.last_mut() {
+            page.role = role;
+            page.geometry = geometry;
+            page.y = self.top;
+        }
+    }
+
+    /// Меняет ориентацию раздела и пересчитывает геометрию текста.
+    ///
+    /// Смена ориентации начинается с новой страницы, а параметры поверхности
+    /// PDF обновляются перед отрисовкой каждой страницы.
+    fn section(&mut self, landscape: bool) {
+        if self.landscape == landscape {
+            return;
+        }
+        self.landscape = landscape;
+        let geometry = page_geometry(&self.text.document.project.page, landscape);
+        if !self.page().objects.is_empty() || !self.page().notes.is_empty() {
+            self.pages.push(Page::new(geometry.clone(), self.role));
+        } else if let Some(page) = self.pages.last_mut() {
+            page.geometry = geometry.clone();
+            page.y = geometry.top;
+        }
+        self.left = geometry.left;
+        self.width = geometry.width;
+        self.top = geometry.top;
+        self.bottom = geometry.bottom;
+        self.page_width = geometry.page_width;
+        self.page_height = geometry.page_height;
     }
 
     /// Вёрстает титульную страницу, оглавление, тело и автоматическую библиографию.
@@ -171,19 +315,30 @@ impl<'a> Layout<'a> {
     /// Ошибка размещения основного блока привязывается к его исходнику.
     fn assemble(&mut self) -> Result<()> {
         let doc = self.text.document;
-        if doc.project.has_title_page() {
-            self.title_page()?;
-            self.new_page();
-        }
         let headings: Vec<_> = doc
             .headings()
             .filter(|h| h.level <= doc.project.contents.depth)
             .collect();
-        if doc.project.contents.enabled
-            && (!headings.is_empty() || doc.has_automatic_bibliography())
-        {
+        let has_contents = doc.project.contents.enabled
+            && (!headings.is_empty() || doc.has_automatic_bibliography());
+        if doc.project.has_title_page() {
+            self.start_page(PageRole::Title);
+            self.title_page()?;
+            self.start_page(if has_contents {
+                PageRole::Contents
+            } else {
+                PageRole::Main
+            });
+        } else {
+            self.start_page(if has_contents {
+                PageRole::Contents
+            } else {
+                PageRole::Main
+            });
+        }
+        if has_contents {
             self.contents(&headings)?;
-            self.new_page();
+            self.start_page(PageRole::Main);
         }
         for block in &doc.blocks {
             self.block(&block.kind)
@@ -517,6 +672,8 @@ impl<'a> Layout<'a> {
         let doc = self.text.document;
         match kind {
             BlockKind::PageBreak => self.new_page(),
+            BlockKind::Section { landscape } => self.section(*landscape),
+            BlockKind::Appendix => {}
             BlockKind::Heading(heading) => {
                 if heading.structural
                     || (heading.level == 1 && doc.project.page.chapters_on_new_page)
@@ -1171,8 +1328,50 @@ impl<'a> Layout<'a> {
     /// Добавляет страницу, если на текущей уже размещены объекты.
     fn new_page(&mut self) {
         if !self.page().objects.is_empty() {
-            self.pages.push(Page::new(self.top));
+            let geometry = self.current_geometry();
+            self.pages.push(Page::new(geometry, self.role));
         }
+    }
+
+    /// Вычисляет отображаемые номера страниц по стилям разделов.
+    fn page_numbering(&self) -> Vec<PageNumber> {
+        let styles = self.text.document.project.numbering.pages;
+        let mut counters = [0usize; 3];
+        let mut result = Vec::with_capacity(self.pages.len());
+        for page in &self.pages {
+            let (index, style) = match page.role {
+                PageRole::Title => (0, styles.title),
+                PageRole::Contents => (1, styles.contents),
+                PageRole::Main => (2, styles.main),
+            };
+            let style = match style {
+                crate::config::PageNumberStyle::Hidden => None,
+                other => Some(other),
+            };
+            match style {
+                Some(crate::config::PageNumberStyle::Arabic) => {
+                    counters[index] += 1;
+                    let value = counters[index];
+                    result.push(PageNumber {
+                        label: Some(value.to_string()),
+                        number: value,
+                    });
+                }
+                Some(crate::config::PageNumberStyle::Roman) => {
+                    counters[index] += 1;
+                    let value = counters[index];
+                    result.push(PageNumber {
+                        label: Some(roman_number(value)),
+                        number: value,
+                    });
+                }
+                _ => result.push(PageNumber {
+                    label: None,
+                    number: 0,
+                }),
+            }
+        }
+        result
     }
 
     /// Возвращает текущую, последнюю страницу плана.
@@ -1220,7 +1419,9 @@ impl<'a> Layout<'a> {
                 PdfOutline::empty(),
             )?;
         }
+        let numbering = self.page_numbering();
         for (index, page) in self.pages.iter().enumerate() {
+            surface.set_size(page.geometry.page_width, page.geometry.page_height)?;
             for object in &page.objects {
                 match object {
                     Draw::Line(line, x, y) => line.draw(cr, *x, *y)?,
@@ -1270,7 +1471,7 @@ impl<'a> Layout<'a> {
                     Draw::Destination(name, y) => {
                         cr.tag_begin(
                             "cairo.dest",
-                            &format!("name='{name}' x={} y={y}", self.left),
+                            &format!("name='{name}' x={} y={y}", page.geometry.left),
                         );
                         cr.tag_end("cairo.dest");
                     }
@@ -1279,13 +1480,20 @@ impl<'a> Layout<'a> {
                         y,
                         leader_left,
                     } => {
-                        let number = self.destinations[destination].to_string();
+                        let target_page = self.destinations[destination];
+                        let number = numbering
+                            .get(target_page.saturating_sub(1))
+                            .and_then(|info| info.label.clone())
+                            .unwrap_or_else(|| target_page.to_string());
                         let mut style = doc.styles.body.clone();
                         style.align = Align::Right;
                         style.first_line_mm = 0.0;
-                        let number = self.text.layout(Text::plain(&number), &style, self.width)?;
+                        let geometry = &page.geometry;
+                        let number =
+                            self.text
+                                .layout(Text::plain(&number), &style, geometry.width)?;
                         let line = &number.lines[0];
-                        let number_left = self.left + line.left_edge();
+                        let number_left = geometry.left + line.left_edge();
                         let leader_right = number_left - 6.0;
                         if leader_right > *leader_left {
                             let baseline = *y + line.baseline;
@@ -1297,44 +1505,64 @@ impl<'a> Layout<'a> {
                             cr.stroke()?;
                             cr.restore()?;
                         }
-                        line.draw(cr, self.left, *y)?;
+                        line.draw(cr, geometry.left, *y)?;
                         link(
                             cr,
                             destination,
                             number_left,
                             *y,
-                            self.width - line.left_edge(),
+                            geometry.width - line.left_edge(),
                             line.height,
                         );
                     }
                 }
             }
             if !page.notes.is_empty() {
-                let mut y = self.bottom - page.note_height;
+                let geometry = &page.geometry;
+                let mut y = geometry.bottom - page.note_height;
                 cr.set_line_width(0.45);
-                cr.move_to(self.left, y - 4.0);
-                cr.line_to(self.left + (self.width / 3.0).min(120.0), y - 4.0);
+                cr.move_to(geometry.left, y - 4.0);
+                cr.line_to(
+                    geometry.left + (geometry.width / 3.0).min(120.0),
+                    y - 4.0,
+                );
                 cr.stroke()?;
                 for note in &page.notes {
                     y += note.before;
                     for line in &note.lines {
-                        line.draw(cr, self.left, y)?;
+                        line.draw(cr, geometry.left, y)?;
                         y += line.height;
                     }
                     y += note.after;
                 }
             }
-            if index != 0 || !doc.project.has_title_page() {
-                self.furniture(index + 1)?;
-            }
+            self.furniture(index, page, numbering[index].label.as_deref())?;
             cr.show_page()?;
         }
         Ok(())
     }
 
     /// Размещает колонтитулы и номер страницы в пределах полей листа.
-    fn furniture(&self, page_number: usize) -> Result<()> {
+    fn furniture(&self, page_index: usize, page: &Page, number: Option<&str>) -> Result<()> {
         let config = &self.text.document.project.page;
+        if page.role == PageRole::Title {
+            return Ok(());
+        }
+        let mut header_text = config.header.as_str();
+        let mut footer_text = config.footer.as_str();
+        let mut show_number = config.number_pages && number.is_some();
+        if page_index == 0 {
+            if let Some(value) = &config.first_page.header {
+                header_text = value;
+            }
+            if let Some(value) = &config.first_page.footer {
+                footer_text = value;
+            }
+            if let Some(value) = config.first_page.number_pages {
+                show_number = value && number.is_some();
+            }
+        }
+        let geometry = &page.geometry;
         let style = Style {
             align: Align::Center,
             size_pt: 10.0,
@@ -1349,34 +1577,35 @@ impl<'a> Layout<'a> {
         let cr = self.text.context;
         let header = self
             .text
-            .layout(Text::plain(&config.header), &style, self.width)?;
-        if !config.header.is_empty() {
-            let y = (self.top - header.height()).max(0.0) * 0.55;
+            .layout(Text::plain(header_text), &style, geometry.width)?;
+        if !header_text.is_empty() {
+            let y = (geometry.top - header.height()).max(0.0) * 0.55;
             let mut top = y;
             for line in header.lines {
-                line.draw(cr, self.left, top)?;
+                line.draw(cr, geometry.left, top)?;
                 top += line.height;
             }
         }
         let mut lines = Vec::new();
-        if !config.footer.is_empty() {
+        if !footer_text.is_empty() {
             lines.extend(
                 self.text
-                    .layout(Text::plain(&config.footer), &style, self.width)?
+                    .layout(Text::plain(footer_text), &style, geometry.width)?
                     .lines,
             );
         }
-        if config.number_pages {
+        if show_number {
             lines.extend(
                 self.text
-                    .layout(Text::plain(&page_number.to_string()), &style, self.width)?
+                    .layout(Text::plain(number.unwrap_or_default()), &style, geometry.width)?
                     .lines,
             );
         }
         let height = lines.iter().map(|line| line.height).sum::<f64>();
-        let mut y = self.bottom + ((self.page_height - self.bottom - height) * 0.55).max(0.0);
+        let mut y = geometry.bottom
+            + ((geometry.page_height - geometry.bottom - height) * 0.55).max(0.0);
         for line in lines {
-            line.draw(cr, self.left, y)?;
+            line.draw(cr, geometry.left, y)?;
             y += line.height;
         }
         Ok(())
@@ -1449,9 +1678,12 @@ fn draw_table_cells(
     }
 }
 
-/// Формирует видимый заголовок, добавляя номер при его наличии.
+/// Формирует видимый заголовок, добавляя номер или букву приложения.
 fn heading_title(heading: &Heading) -> String {
-    if heading.target.kind == TargetKind::NumberedHeading {
+    if matches!(
+        heading.target.kind,
+        TargetKind::NumberedHeading | TargetKind::AppendixHeading
+    ) {
         format!("{} {}", heading.target.value, heading.title)
     } else {
         heading.title.clone()

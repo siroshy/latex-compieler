@@ -74,6 +74,10 @@ pub enum BlockKind {
     Source {
         text: Vec<Inline>,
     },
+    Section {
+        landscape: bool,
+    },
+    Appendix,
     Bibliography,
     PageBreak,
 }
@@ -92,6 +96,7 @@ pub struct Heading {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     NumberedHeading,
+    AppendixHeading,
     Heading,
     Equation,
     Figure,
@@ -263,6 +268,7 @@ struct Assembly {
     blocks: Vec<Block>,
     references: BTreeMap<String, Target>,
     sections: [usize; 9],
+    appendix: bool,
     equation_numbering: EquationNumbering,
     text_width_mm: f64,
     text_height_mm: f64,
@@ -327,12 +333,28 @@ impl Assembly {
                     if index == 0 {
                         self.section_equations = 0;
                     }
-                    let number = self.sections[..=index]
-                        .iter()
-                        .map(usize::to_string)
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    self.target(TargetKind::NumberedHeading, number, label)?
+                    if self.appendix {
+                        let top = appendix_letter(self.sections[0])?;
+                        let number = if index == 0 {
+                            top
+                        } else {
+                            let mut parts = vec![top];
+                            parts.extend(
+                                self.sections[1..=index]
+                                    .iter()
+                                    .map(usize::to_string),
+                            );
+                            parts.join(".")
+                        };
+                        self.target(TargetKind::AppendixHeading, number, label)?
+                    } else {
+                        let number = self.sections[..=index]
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        self.target(TargetKind::NumberedHeading, number, label)?
+                    }
                 } else {
                     self.target(TargetKind::Heading, title.clone(), label)?
                 };
@@ -427,6 +449,13 @@ impl Assembly {
             }
             SourceBlock::List(list) => BlockKind::List(list),
             SourceBlock::Source { text } => BlockKind::Source { text },
+            SourceBlock::Section { landscape } => BlockKind::Section { landscape },
+            SourceBlock::Appendix => {
+                self.appendix = true;
+                self.sections.fill(0);
+                self.section_equations = 0;
+                BlockKind::Appendix
+            }
             SourceBlock::Bibliography => BlockKind::Bibliography,
             SourceBlock::PageBreak => BlockKind::PageBreak,
         })
@@ -439,7 +468,12 @@ impl Assembly {
             EquationNumbering::Continuous => self.equations.to_string(),
             EquationNumbering::Section => {
                 self.section_equations += 1;
-                format!("{}.{}", self.sections[0], self.section_equations)
+                let prefix = if self.appendix {
+                    appendix_letter(self.sections[0]).unwrap_or_else(|_| "0".to_owned())
+                } else {
+                    self.sections[0].to_string()
+                };
+                format!("{prefix}.{}", self.section_equations)
             }
         }
     }
@@ -462,6 +496,19 @@ impl Assembly {
         }
         Ok(target)
     }
+}
+
+/// Возвращает заглавную букву приложения по номеру, начиная с единицы.
+fn appendix_letter(index: usize) -> Result<String> {
+    const LETTERS: &str = "АБВГДЕЖЗИКЛМНОПРСТУФХЦЧШЩЭЮЯ";
+    if index == 0 {
+        return Err("приложение должно находиться в нумерованном разделе".into());
+    }
+    LETTERS
+        .chars()
+        .nth(index - 1)
+        .map(|letter| letter.to_string())
+        .ok_or_else(|| "слишком много приложений".into())
 }
 
 /// Переводит размер растра в миллиметры при разрешении 96 DPI.
@@ -546,6 +593,7 @@ impl Validation<'_> {
         match block {
             BlockKind::Paragraph { text, .. } | BlockKind::Source { text } => self.inlines(text)?,
             BlockKind::List(list) => self.list(list)?,
+            BlockKind::Section { .. } | BlockKind::Appendix => {}
             BlockKind::Figure { caption, .. } => self.inlines(caption)?,
             BlockKind::Table { rows, caption, .. } => {
                 self.inlines(caption)?;

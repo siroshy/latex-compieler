@@ -10,7 +10,7 @@ mod lists;
 use self::lists::ListNumbering;
 use crate::Result;
 use crate::code::{Color, Token};
-use crate::config::{Align, Style, pt};
+use crate::config::{Align, PageNumberStyle, Style, pt};
 use crate::markup::{Cell, Inline, table_cell_positions};
 use crate::math::{Math, MatrixKind};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
@@ -33,16 +33,117 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
     } else {
         BTreeMap::new()
     };
+    let initial_role = initial_page_role(document);
+    let first_page = document.project.page.first_page.is_configured()
+        && !document.project.has_title_page();
+    let first_header = first_page
+        && !first_page_header(document).is_empty();
+    let first_footer = first_page
+        && (!first_page_footer(document).is_empty()
+            || first_page_shows_number(document));
     let mut writer = Word {
         document,
         notes: Vec::new(),
         images: Vec::new(),
         list_numbering: Vec::new(),
-        page_width: text_width(document),
+        page_width: page_text_width(document, false),
         page_numbers,
+        section_page_format: page_format(document, initial_role),
+        section_title_page: document.project.has_title_page() || first_page,
+        section_landscape: false,
+        section_written: false,
+        after_section_break: false,
+        has_first_header: first_header,
+        has_first_footer: first_footer,
     };
     let body = writer.body()?;
     writer.package(body)
+}
+
+/// Роль первой страницы документа для выбора стиля нумерации.
+fn initial_page_role(document: &Document) -> PageRole {
+    if document.project.has_title_page() {
+        PageRole::Title
+    } else if has_contents(document) {
+        PageRole::Contents
+    } else {
+        PageRole::Main
+    }
+}
+
+/// Проверяет, будет ли документ содержать раздел оглавления.
+fn has_contents(document: &Document) -> bool {
+    if !document.project.contents.enabled {
+        return false;
+    }
+    document
+        .headings()
+        .any(|heading| heading.level <= document.project.contents.depth)
+        || document.has_automatic_bibliography()
+}
+
+/// Роль страницы для выбора номера в DOCX.
+#[derive(Clone, Copy)]
+enum PageRole {
+    Title,
+    Contents,
+    Main,
+}
+
+/// Возвращает формат и начальный номер страницы в формате Word.
+fn page_format(document: &Document, role: PageRole) -> Option<(&'static str, Option<usize>)> {
+    let pages = document.project.numbering.pages;
+    let style = match role {
+        PageRole::Title => pages.title,
+        PageRole::Contents => pages.contents,
+        PageRole::Main => pages.main,
+    };
+    match style {
+        PageNumberStyle::Hidden => None,
+        PageNumberStyle::Arabic => Some(("decimal", Some(1))),
+        PageNumberStyle::Roman => Some(("upperRoman", Some(1))),
+    }
+}
+
+/// Текст верхнего колонтитула первой страницы с учётом переопределения.
+fn first_page_header(document: &Document) -> &str {
+    document
+        .project
+        .page
+        .first_page
+        .header
+        .as_deref()
+        .unwrap_or(&document.project.page.header)
+}
+
+/// Текст нижнего колонтитула первой страницы с учётом переопределения.
+fn first_page_footer(document: &Document) -> &str {
+    document
+        .project
+        .page
+        .first_page
+        .footer
+        .as_deref()
+        .unwrap_or(&document.project.page.footer)
+}
+
+/// Проверяет, выводится ли номер на первой странице документа.
+fn first_page_shows_number(document: &Document) -> bool {
+    let page = &document.project.page;
+    page.first_page
+        .number_pages
+        .unwrap_or(page.number_pages)
+        && page_format(document, initial_page_role(document)).is_some()
+}
+
+/// Ширина текстовой области для указанной ориентации страницы.
+fn page_text_width(document: &Document, landscape: bool) -> f64 {
+    let page = &document.project.page;
+    let (mut width, mut height) = page.format.dimensions_mm();
+    if landscape {
+        std::mem::swap(&mut width, &mut height);
+    }
+    pt(width - page.margins_mm.left - page.margins_mm.right)
 }
 
 /// Сборщик основного XML и ресурсов, на которые он ссылается.
@@ -57,6 +158,13 @@ struct Word<'a> {
     list_numbering: Vec<ListNumbering>,
     page_width: f64,
     page_numbers: BTreeMap<String, usize>,
+    section_page_format: Option<(&'static str, Option<usize>)>,
+    section_title_page: bool,
+    section_landscape: bool,
+    section_written: bool,
+    after_section_break: bool,
+    has_first_header: bool,
+    has_first_footer: bool,
 }
 
 impl Word<'_> {
@@ -69,6 +177,11 @@ impl Word<'_> {
         let doc = self.document;
         let mut out = String::new();
         let mut new_page = false;
+        let headings: Vec<_> = doc
+            .headings()
+            .filter(|h| h.level <= doc.project.contents.depth)
+            .collect();
+        let contents_enabled = has_contents(doc);
         if doc.project.has_title_page() {
             if doc.project.title_page.blocks.is_empty() {
                 paragraph(
@@ -81,34 +194,74 @@ impl Word<'_> {
             } else {
                 self.title_page(&mut out)?;
             }
-            new_page = true;
+            self.section_written = true;
+            self.finish_section(&mut out)?;
+            self.start_section(if contents_enabled {
+                PageRole::Contents
+            } else {
+                PageRole::Main
+            });
+            new_page = false;
         }
-        let headings: Vec<_> = doc
-            .headings()
-            .filter(|h| h.level <= doc.project.contents.depth)
-            .collect();
-        if doc.project.contents.enabled
-            && (!headings.is_empty() || doc.has_automatic_bibliography())
-        {
-            self.contents(&mut out, new_page, &headings);
-            new_page = true;
+        if contents_enabled {
+            self.contents(&mut out, false, &headings);
+            self.section_written = true;
+            self.finish_section(&mut out)?;
+            self.start_section(PageRole::Main);
+            new_page = false;
         }
         for block in &doc.blocks {
+            if let BlockKind::Section { landscape } = &block.kind {
+                if self.section_landscape != *landscape {
+                    if self.section_written {
+                        self.finish_section(&mut out)?;
+                        self.section_page_format = self
+                            .section_page_format
+                            .map(|(format, _)| (format, None));
+                        self.section_title_page = false;
+                        self.after_section_break = true;
+                    }
+                    self.section_landscape = *landscape;
+                    self.page_width = page_text_width(doc, *landscape);
+                }
+                continue;
+            }
+            if matches!(block.kind, BlockKind::Appendix) {
+                continue;
+            }
+            let suppress_break = std::mem::take(&mut self.after_section_break);
+            if suppress_break {
+                new_page = false;
+            }
             match &block.kind {
                 BlockKind::PageBreak => new_page = true,
+                BlockKind::Section { .. } | BlockKind::Appendix => {}
                 BlockKind::Heading(heading) => {
-                    let chapter = heading.structural
-                        || (heading.level == 1 && doc.project.page.chapters_on_new_page);
+                    let chapter = (heading.structural
+                        || (heading.level == 1 && doc.project.page.chapters_on_new_page))
+                        && !suppress_break;
                     let level = heading.level;
                     let numbered = heading.target.kind == TargetKind::NumberedHeading;
+                    let appendix_numbered =
+                        heading.target.kind == TargetKind::AppendixHeading;
                     let style = if heading.structural {
                         "StructuralOutline".to_owned()
-                    } else if numbered {
+                    } else if numbered || appendix_numbered {
                         format!("Heading{level}")
                     } else {
                         format!("UnnumberedHeading{level}")
                     };
-                    let title = anchor(&heading.target, &run(&heading.title, ""));
+                    let title = if appendix_numbered {
+                        // Закладка охватывает только буквенный номер, чтобы поле REF
+                        // возвращало обозначение приложения, а не весь заголовок.
+                        format!(
+                            "{}{}",
+                            anchor(&heading.target, &run(&heading.target.value, "")),
+                            run(&format!(" {}", heading.title), "")
+                        )
+                    } else {
+                        anchor(&heading.target, &run(&heading.title, ""))
+                    };
                     paragraph(
                         &mut out,
                         &style,
@@ -219,6 +372,7 @@ impl Word<'_> {
                     new_page = false;
                 }
             }
+            self.section_written = true;
         }
         if doc.has_automatic_bibliography() {
             let title = anchor_named(
@@ -228,32 +382,69 @@ impl Word<'_> {
             );
             paragraph(&mut out, "StructuralOutline", true, None, &title);
             self.bibliography_entries(&mut out, false);
+            self.section_written = true;
         }
+        out.push_str(&self.section_properties());
+        Ok(out)
+    }
+
+    /// Завершает текущую секцию OOXML разрывом перед следующей.
+    fn finish_section(&mut self, out: &mut String) -> Result<()> {
+        let properties = self.section_properties();
+        write!(out, "<w:p><w:pPr>{properties}</w:pPr></w:p>").unwrap();
+        self.section_written = false;
+        Ok(())
+    }
+
+    /// Начинает секцию с новым стилем нумерации страниц.
+    fn start_section(&mut self, role: PageRole) {
+        self.section_page_format = page_format(self.document, role);
+        self.section_title_page = false;
+        self.section_landscape = false;
+        self.page_width = page_text_width(self.document, false);
+        self.after_section_break = true;
+        self.section_written = false;
+    }
+
+    /// Собирает свойства секции с учётом ориентации, колонтитулов и номеров.
+    fn section_properties(&self) -> String {
+        let doc = self.document;
         let page = &doc.project.page;
-        let (width, height) = page.format.dimensions_mm();
+        let (mut width, mut height) = page.format.dimensions_mm();
+        if self.section_landscape {
+            std::mem::swap(&mut width, &mut height);
+        }
         let m = &page.margins_mm;
-        let header = if page.header.is_empty() {
-            ""
-        } else {
-            r#"<w:headerReference w:type="default" r:id="Header"/>"#
+        let mut references = String::new();
+        if !page.header.is_empty() {
+            references.push_str(r#"<w:headerReference w:type="default" r:id="Header"/>"#);
+        }
+        if !(page.footer.is_empty() && !page.number_pages) {
+            references.push_str(r#"<w:footerReference w:type="default" r:id="Footer"/>"#);
+        }
+        if self.section_title_page && self.has_first_header {
+            references.push_str(r#"<w:headerReference w:type="first" r:id="HeaderFirst"/>"#);
+        }
+        if self.section_title_page && self.has_first_footer {
+            references.push_str(r#"<w:footerReference w:type="first" r:id="FooterFirst"/>"#);
+        }
+        let page_numbering = match self.section_page_format {
+            Some((format, Some(start))) => {
+                format!(r#"<w:pgNumType w:fmt="{format}" w:start="{start}"/>"#)
+            }
+            Some((format, None)) => format!(r#"<w:pgNumType w:fmt="{format}"/>"#),
+            None => String::new(),
         };
-        let footer = if page.footer.is_empty() && !page.number_pages {
-            ""
-        } else {
-            r#"<w:footerReference w:type="default" r:id="Footer"/>"#
-        };
-        let title = if doc.project.has_title_page() {
+        let title_page = if self.section_title_page {
             "<w:titlePg/>"
         } else {
             ""
         };
-        write!(
-            out,
-            r#"<w:sectPr>{header}{footer}<w:pgSz w:w="{}" w:h="{}"/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="0"/>{title}</w:sectPr>"#,
+        format!(
+            r#"<w:sectPr>{references}<w:pgSz w:w="{}" w:h="{}"/><w:pgMar w:top="{}" w:right="{}" w:bottom="{}" w:left="{}" w:header="{}" w:footer="{}" w:gutter="0"/>{page_numbering}{title_page}</w:sectPr>"#,
             twips(pt(width)), twips(pt(height)), twips(pt(m.top)), twips(pt(m.right)),
             twips(pt(m.bottom)), twips(pt(m.left)), twips(pt(m.top * 0.45)), twips(pt(m.bottom * 0.45))
-        ).unwrap();
-        Ok(out)
+        )
     }
 
     /// Выводит записи библиографии и ставит закладку на каждое описание.
@@ -290,7 +481,10 @@ impl Word<'_> {
             twips(self.page_width)
         );
         for heading in headings {
-            let prefix = if heading.target.kind == TargetKind::NumberedHeading {
+            let prefix = if matches!(
+                heading.target.kind,
+                TargetKind::NumberedHeading | TargetKind::AppendixHeading
+            ) {
                 format!("{} ", heading.target.value)
             } else {
                 String::new()
@@ -647,27 +841,40 @@ impl Word<'_> {
             )?;
         }
         if doc.project.page.number_pages || !doc.project.page.footer.is_empty() {
-            let mut xml = format!(r#"<w:ftr xmlns:w="{W}">"#);
-            let mut footer = run(&doc.project.page.footer, "");
-            if doc.project.page.number_pages {
-                if !doc.project.page.footer.is_empty() {
-                    paragraph(&mut xml, "HeaderFooter", false, None, &footer);
-                }
-                footer = field(
-                    "PAGE",
-                    if doc.project.has_title_page() {
-                        "2"
-                    } else {
-                        "1"
-                    },
-                    "",
-                );
-            }
-            paragraph(&mut xml, "HeaderFooter", false, None, &footer);
-            xml.push_str("</w:ftr>");
+            let xml = footer_xml(&doc.project.page.footer, doc.project.page.number_pages);
             package.word_part(
                 "Footer",
                 "footer",
+                "footer",
+                &xml,
+                &mut relationships,
+                &mut types,
+            )?;
+        }
+        if self.has_first_header {
+            let mut xml = format!(r#"<w:hdr xmlns:w="{W}">"#);
+            paragraph(
+                &mut xml,
+                "HeaderFooter",
+                false,
+                None,
+                &run(first_page_header(doc), ""),
+            );
+            xml.push_str("</w:hdr>");
+            package.word_part(
+                "HeaderFirst",
+                "headerFirst",
+                "header",
+                &xml,
+                &mut relationships,
+                &mut types,
+            )?;
+        }
+        if self.has_first_footer {
+            let xml = footer_xml(first_page_footer(doc), first_page_shows_number(doc));
+            package.word_part(
+                "FooterFirst",
+                "footerFirst",
                 "footer",
                 &xml,
                 &mut relationships,
@@ -965,6 +1172,21 @@ impl Word<'_> {
         out.push_str("</w:footnotes>");
         out
     }
+}
+
+/// Формирует XML нижнего колонтитула с текстом и полем PAGE.
+fn footer_xml(text: &str, show_number: bool) -> String {
+    let mut xml = format!(r#"<w:ftr xmlns:w="{W}">"#);
+    let mut footer = run(text, "");
+    if show_number {
+        if !text.is_empty() {
+            paragraph(&mut xml, "HeaderFooter", false, None, &footer);
+        }
+        footer = field("PAGE", "1", "");
+    }
+    paragraph(&mut xml, "HeaderFooter", false, None, &footer);
+    xml.push_str("</w:ftr>");
+    xml
 }
 
 /// Формирует свойства документа для `docProps/core.xml`.
@@ -1570,11 +1792,6 @@ fn emu(points: f64) -> i64 {
     (points * 12700.0).round() as i64
 }
 
-/// Возвращает ширину текстовой области страницы в пунктах.
-fn text_width(doc: &Document) -> f64 {
-    pt(doc.project.page.format.dimensions_mm().0
-        - doc.project.page.margins_mm.left
-        - doc.project.page.margins_mm.right)
-}
+
 
 

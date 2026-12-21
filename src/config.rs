@@ -35,11 +35,40 @@ pub struct Project {
     pub numbering: Numbering,
 }
 
-/// Правила нумерации объектов документа.
+/// Правила нумерации объектов и страниц документа.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Numbering {
     pub equations: EquationNumbering,
+    pub pages: PageNumbering,
+}
+
+/// Нумерация титульной страницы, содержания и основного текста.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PageNumbering {
+    pub title: PageNumberStyle,
+    pub contents: PageNumberStyle,
+    pub main: PageNumberStyle,
+}
+
+impl Default for PageNumbering {
+    fn default() -> Self {
+        Self {
+            title: PageNumberStyle::Hidden,
+            contents: PageNumberStyle::Roman,
+            main: PageNumberStyle::Arabic,
+        }
+    }
+}
+
+/// Вид отображения номера страницы.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageNumberStyle {
+    Hidden,
+    Arabic,
+    Roman,
 }
 
 /// Способ нумерации формул: сквозной или по текущему разделу.
@@ -196,6 +225,7 @@ pub struct Page {
     pub footer: String,
     pub number_pages: bool,
     pub chapters_on_new_page: bool,
+    pub first_page: FirstPage,
 }
 
 impl Default for Page {
@@ -207,7 +237,24 @@ impl Default for Page {
             footer: String::new(),
             number_pages: true,
             chapters_on_new_page: true,
+            first_page: FirstPage::default(),
         }
+    }
+}
+
+/// Особые колонтитулы и номер первой страницы документа.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FirstPage {
+    pub header: Option<String>,
+    pub footer: Option<String>,
+    pub number_pages: Option<bool>,
+}
+
+impl FirstPage {
+    /// Проверяет, заданы ли отдельные настройки первой страницы.
+    pub fn is_configured(&self) -> bool {
+        self.header.is_some() || self.footer.is_some() || self.number_pages.is_some()
     }
 }
 
@@ -410,12 +457,22 @@ impl Project {
             return Err("в project.yaml обязательны непустые title и files".into());
         }
         for (name, value) in [
-            ("title", manifest.title.as_str()),
-            ("contents.title", manifest.contents.title.as_str()),
-            ("page.header", manifest.page.header.as_str()),
-            ("page.footer", manifest.page.footer.as_str()),
+            ("title", Some(manifest.title.as_str())),
+            ("contents.title", Some(manifest.contents.title.as_str())),
+            ("page.header", Some(manifest.page.header.as_str())),
+            ("page.footer", Some(manifest.page.footer.as_str())),
+            (
+                "page.first_page.header",
+                manifest.page.first_page.header.as_deref(),
+            ),
+            (
+                "page.first_page.footer",
+                manifest.page.first_page.footer.as_deref(),
+            ),
         ] {
-            if value.chars().any(char::is_control) {
+            if let Some(value) = value
+                && value.chars().any(char::is_control)
+            {
                 return Err(format!("в {name} допустим только однострочный текст").into());
             }
         }

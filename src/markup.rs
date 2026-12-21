@@ -180,6 +180,10 @@ pub enum SourceBlock {
     Source {
         text: Vec<Inline>,
     },
+    Section {
+        landscape: bool,
+    },
+    Appendix,
     Bibliography,
     PageBreak,
 }
@@ -301,6 +305,12 @@ impl Parser<'_> {
                 require_empty(tail)?;
                 SourceBlock::Bibliography
             }
+            Some("appendix") => {
+                let mut tail = text;
+                control(&mut tail)?;
+                require_empty(tail)?;
+                SourceBlock::Appendix
+            }
             Some("style") => {
                 let mut tail = text;
                 control(&mut tail)?;
@@ -350,6 +360,10 @@ impl Parser<'_> {
                 match group(&mut tail)? {
                     "equation" => self.equation(tail)?,
                     "align" => self.align(tail)?,
+                    "landscape" => {
+                        require_empty(tail)?;
+                        SourceBlock::Section { landscape: true }
+                    }
                     "table" => self.table(tail)?,
                     "code" => self.code(tail)?,
                     "itemize" => SourceBlock::List(self.list(ListKind::Itemize, tail)?),
@@ -358,7 +372,17 @@ impl Parser<'_> {
                 }
             }
             Some("item") => return Err(r"\item вне списка".into()),
-            Some("end") => return Err(r"\end вне окружения".into()),
+            Some("end") => {
+                let mut tail = text;
+                control(&mut tail)?;
+                let environment = group(&mut tail)?;
+                require_empty(tail)?;
+                if environment == "landscape" {
+                    SourceBlock::Section { landscape: false }
+                } else {
+                    return Err(r"\end вне окружения".into());
+                }
+            }
             _ => return self.paragraphs(text, line),
         };
         self.blocks.push(Located { line, kind });
@@ -995,6 +1019,7 @@ fn is_block_command(name: &str) -> bool {
             | "printbibliography"
             | "figure"
             | "source"
+            | "appendix"
             | "style"
     )
 }
