@@ -12,6 +12,21 @@ page:
 contents:
   enabled: true
   depth: 3
+metadata:
+  author: И. И. Иванов
+  keywords: [научно-исследовательская работа, измерения, статистика]
+  subject: Оценка антропогенной трансформации и экологического состояния русла реки
+  date: 2026
+  language: ru-RU
+typography:
+  dashes: true
+  quotes: true
+  non_breaking_spaces: true
+variables:
+  supervisor: И. И. Иванов
+  executor: П. П. Петров
+  city: Москва
+  year: 2026
 files:
   - path: methods.tex
   - path: measurements.tex

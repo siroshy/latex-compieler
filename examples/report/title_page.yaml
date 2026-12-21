@@ -12,8 +12,8 @@ blocks:
       heading_style: title_approval_heading
       heading: УТВЕРЖДАЮ
       role: Заведующий кафедрой
-      name: И. И. Иванов
-      date: «___» ____________ 20__ г.
+      name: "{{ supervisor }}"
+      date: "«___» ____________ {{ year }} г."
       width_mm: 85
       align: right
   - spacer_mm: 18
@@ -30,18 +30,18 @@ blocks:
   - signature:
       style: title_signature
       role: Руководитель НИР
-      name: И. И. Иванов
-      date: «___» ____________ 20__ г.
+      name: "{{ supervisor }}"
+      date: "«___» ____________ {{ year }} г."
       widths: [3, 2, 3]
   - spacer_mm: 6
   - signature:
       style: title_signature
       role: Исполнитель
-      name: П. П. Петров
-      date: «___» ____________ 20__ г.
+      name: "{{ executor }}"
+      date: "«___» ____________ {{ year }} г."
       widths: [3, 2, 3]
   - spacer_mm: 24
   - style: title_city
     text: |
-      Москва
-      2026
+      {{ city }}
+      {{ year }}
