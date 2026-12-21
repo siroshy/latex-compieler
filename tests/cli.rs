@@ -1083,7 +1083,7 @@ fn stores_cached_page_numbers_in_docx_contents() {
     );
     let docx = docx.unwrap();
     let body = document_xml(&docx);
-    for (bookmark, page) in [("Target1", "3"), ("Target2", "4")] {
+    for (bookmark, page) in [("Target1", "1"), ("Target2", "2")] {
         let link = format!(r#"<w:hyperlink w:anchor="{bookmark}">"#);
         let anchor = body.find(&link).unwrap();
         let start = body[..anchor].rfind("<w:p>").unwrap();
@@ -1763,6 +1763,139 @@ files:
     ] {
         assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
     }
+}
+
+#[test]
+fn exports_landscape_sections_appendices_and_first_page_furniture() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-sections-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Секции и приложения
+title_page: true
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r"\structsection{Введение}
+Текст введения.
+
+\section{Методы}\label{sec:methods}
+Описание методов.
+
+\begin{landscape}
+\section{Альбомный раздел}\label{sec:wide}
+Широкая таблица.
+\end{landscape}
+
+Обратно в портрет.
+
+\appendix
+\section{Дополнительные данные}\label{app:data}
+Текст приложения.
+\subsection{Подробности}\label{app:details}
+Текст подраздела.
+
+\section{Ещё приложение}\label{app:more}
+Ссылки: \ref{app:data}, \ref{app:details}, \ref{app:more}.
+",
+    )
+    .unwrap();
+    let first = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "first"])
+        .output()
+        .unwrap();
+    let first_pdf = fs::read(output.join("first/project.pdf"));
+    let first_docx = fs::read(output.join("first/project.docx"));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(first_pdf.unwrap().starts_with(b"%PDF-"));
+    let body = document_xml(&first_docx.unwrap());
+    for fragment in [
+        r#"<w:pgNumType w:fmt="upperRoman" w:start="1"/>"#,
+        r#"<w:pgNumType w:fmt="decimal" w:start="1"/>"#,
+        r#"<w:pgNumType w:fmt="decimal"/>"#,
+        r#"<w:pgSz w:w="16838" w:h="11906"/>"#,
+        r#"<w:pgSz w:w="11906" w:h="16838"/>"#,
+        r#"<w:titlePg/>"#,
+        "А Дополнительные данные",
+        "А.1 Подробности",
+        "Б Ещё приложение",
+        "Ссылки: ",
+        ">А</w:t>",
+        ">А.1</w:t>",
+        ">Б</w:t>",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(body.matches("<w:sectPr>").count() >= 4);
+    assert!(!body.contains(r"REF Target4 \w"));
+
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Первая страница
+page:
+  header: Основной верхний
+  footer: Основной нижний
+  number_pages: true
+  first_page:
+    header: Первый верхний
+    footer: Первый нижний
+    number_pages: false
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(output.join("text.tex"), "\\section{Раздел}\nТекст.\n").unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "second"])
+        .output()
+        .unwrap();
+    let second_pdf = fs::read(output.join("second/project.pdf"));
+    let second_docx = fs::read(output.join("second/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second_pdf.unwrap().starts_with(b"%PDF-"));
+    let docx = second_docx.unwrap();
+    let body = document_xml(&docx);
+    for fragment in [
+        r#"<w:headerReference w:type="first" r:id="HeaderFirst"/>"#,
+        r#"<w:footerReference w:type="first" r:id="FooterFirst"/>"#,
+        r#"<w:titlePg/>"#,
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    let mut header = String::new();
+    archive
+        .by_name("word/headerFirst.xml")
+        .unwrap()
+        .read_to_string(&mut header)
+        .unwrap();
+    let mut footer = String::new();
+    archive
+        .by_name("word/footerFirst.xml")
+        .unwrap()
+        .read_to_string(&mut footer)
+        .unwrap();
+    assert!(header.contains("Первый верхний"));
+    assert!(footer.contains("Первый нижний"));
+    assert!(!footer.contains("PAGE"));
 }
 
 fn document_xml(bytes: &[u8]) -> String {
