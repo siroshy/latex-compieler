@@ -121,6 +121,164 @@ fn bundled_template_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Собирает встроенные шаблоны из каталогов пакета по их идентификаторам.
+fn bundled_templates() -> Result<BTreeMap<String, TemplateInfo>> {
+    let mut result = BTreeMap::new();
+    for root in bundled_template_dirs() {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut entries = fs::read_dir(&root)
+            .map_err(|error| format!("{}: {error}", root.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| format!("{}: {error}", root.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+            if !file_type.is_dir() || !entry.path().join("template.yaml").is_file() {
+                continue;
+            }
+            let info = load_template_info(&entry.path())?;
+            result.entry(info.id.clone()).or_insert(info);
+        }
+    }
+    Ok(result)
+}
+
+/// Проверяет, относится ли идентификатор к встроенному шаблону.
+pub fn is_builtin_template(id: &str) -> Result<bool> {
+    Ok(bundled_templates()?.contains_key(id))
+}
+
+/// Удаляет пользовательский шаблон по имени из `template.yaml`.
+///
+/// Встроенные шаблоны защищены от удаления, даже если их копия лежит в
+/// каталоге пользователя. Возвращает описание удалённого шаблона.
+pub fn remove_template(id: &str) -> Result<TemplateInfo> {
+    if !valid_template_id(id) {
+        return Err(format!("недопустимое имя шаблона {id:?}").into());
+    }
+    if is_builtin_template(id)? {
+        return Err(format!(
+            "встроенный шаблон {id:?} защищён от удаления"
+        )
+        .into());
+    }
+    let user_root = user_templates_dir()?;
+    if !user_root.is_dir() {
+        return Err(format!("шаблон {id:?} не найден").into());
+    }
+    let mut entries = fs::read_dir(&user_root)
+        .map_err(|error| format!("{}: {error}", user_root.display()))?
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|error| format!("{}: {error}", user_root.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+        if !file_type.is_dir() || !entry.path().join("template.yaml").is_file() {
+            continue;
+        }
+        let info = load_template_info(&entry.path())?;
+        if info.id != id {
+            continue;
+        }
+        fs::remove_dir_all(&info.path)
+            .map_err(|error| format!("{}: {error}", info.path.display()))?;
+        return Ok(info);
+    }
+    Err(format!("шаблон {id:?} не найден в пользовательском каталоге").into())
+}
+
+/// Обновляет встроенные шаблоны в пользовательском каталоге из комплекта.
+///
+/// Без имени обновляются все встроенные шаблоны; существующие
+/// пользовательские шаблоны с другими идентификаторами сохраняются.
+pub fn update_templates(only: Option<&str>) -> Result<Vec<TemplateInfo>> {
+    let bundled = bundled_templates()?;
+    let selected = match only {
+        Some(id) => {
+            let info = bundled
+                .get(id)
+                .ok_or_else(|| format!("встроенный шаблон {id:?} не найден"))?;
+            vec![info.clone()]
+        }
+        None => bundled.into_values().collect(),
+    };
+    let user_root = user_templates_dir()?;
+    fs::create_dir_all(&user_root).map_err(|error| format!("{}: {error}", user_root.display()))?;
+    let user_canonical = user_root.canonicalize().ok();
+    let mut updated = Vec::new();
+    for info in selected {
+        let source_root = info
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        if source_root
+            .canonicalize()
+            .ok()
+            .zip(user_canonical.as_ref())
+            .is_some_and(|(source, user)| &source == user)
+        {
+            continue;
+        }
+        let temporary = create_template_temp_dir(&user_root, &info.id)?;
+        if let Err(error) = copy_tree(&info.path, &temporary) {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err(error);
+        }
+        let destination = user_root.join(&info.id);
+        let backup = if destination.exists() {
+            let backup = user_root.join(format!(
+                ".{}.{}.old.tmp",
+                info.id,
+                std::process::id()
+            ));
+            if backup.exists() {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            if let Err(error) = fs::rename(&destination, &backup) {
+                let _ = fs::remove_dir_all(&temporary);
+                return Err(format!("{}: {error}", destination.display()).into());
+            }
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(error) = fs::rename(&temporary, &destination) {
+            let _ = fs::remove_dir_all(&temporary);
+            if let Some(backup) = &backup {
+                let _ = fs::rename(backup, &destination);
+            }
+            return Err(format!("{}: {error}", destination.display()).into());
+        }
+        if let Some(backup) = backup {
+            let _ = fs::remove_dir_all(backup);
+        }
+        updated.push(TemplateInfo {
+            path: destination,
+            ..info
+        });
+    }
+    Ok(updated)
+}
+
+/// Создаёт свободный временный каталог внутри каталога шаблонов.
+fn create_template_temp_dir(user_root: &Path, id: &str) -> Result<PathBuf> {
+    for attempt in 0..1000u32 {
+        let candidate = user_root.join(format!(".{id}.{}.{attempt}.tmp", std::process::id()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("{}: {error}", candidate.display()).into()),
+        }
+    }
+    Err("не удалось создать временный каталог для обновления шаблона".into())
+}
+
 /// Копирует недостающие встроенные шаблоны в каталог пользователя.
 ///
 /// Существующие каталоги шаблонов не перезаписываются, поэтому пользователь
@@ -351,22 +509,7 @@ pub fn install_template(source_dir: &Path) -> Result<TemplateInfo> {
 
     // Копирование идёт во временный каталог рядом с целевым, чтобы ошибка
     // не оставляла в хранилище частично установленный шаблон.
-    let mut temporary = None;
-    for attempt in 0..1000u32 {
-        let candidate = user_root.join(format!(".{id}.{}.{attempt}.tmp", std::process::id()));
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                temporary = Some(candidate);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!("{}: {error}", candidate.display()).into());
-            }
-        }
-    }
-    let temporary =
-        temporary.ok_or("не удалось создать временный каталог для установки шаблона")?;
+    let temporary = create_template_temp_dir(&user_root, &id)?;
     if let Err(error) = copy_template_source(source_dir, &temporary) {
         let _ = fs::remove_dir_all(&temporary);
         return Err(error);

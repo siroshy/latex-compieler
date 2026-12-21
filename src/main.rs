@@ -23,7 +23,7 @@ mod templates;
 mod title_page;
 mod typography;
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Общий тип результата для ошибок чтения, разбора и экспорта.
@@ -49,13 +49,14 @@ fn run() -> Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]\n  latex-compiler init [--template ШАБЛОН]\n  latex-compiler init --list-templates\n  latex-compiler install template\n  latex-compiler --version"
+                "Использование:\n  latex-compiler check [project.yaml]\n  latex-compiler build [project.yaml] [--out-dir ПУТЬ] [--format pdf|docx|both]\n  latex-compiler init [--template ШАБЛОН]\n  latex-compiler init --list-templates\n  latex-compiler install template\n  latex-compiler templates [list]\n  latex-compiler templates remove ИМЯ [--yes]\n  latex-compiler templates update [ИМЯ]\n  latex-compiler --version"
             );
             return Ok(());
         }
         Some("init") => return run_init(args),
         Some("install") => return run_install(args),
-        Some("templates" | "list-templates") => return print_templates(),
+        Some("templates") => return run_templates(args),
+        Some("list-templates") => return print_templates(),
         Some("check") => false,
         Some("build") => true,
         _ => return Err(format!("неизвестная команда {:?}", command).into()),
@@ -211,6 +212,127 @@ fn run_install(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()>
         template.title,
         template.path.display()
     );
+    Ok(())
+}
+
+/// Выполняет подкоманды `templates`: список, удаление и обновление.
+fn run_templates(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let Some(action) = args.next() else {
+        return print_templates();
+    };
+    match action.to_str() {
+        Some("--help" | "-h") => {
+            print_templates_help();
+            Ok(())
+        }
+        Some("list") => {
+            if let Some(extra) = args.next() {
+                return Err(format!("лишний аргумент templates list: {extra:?}").into());
+            }
+            print_templates()
+        }
+        Some("remove") => run_templates_remove(args),
+        Some("update") => run_templates_update(args),
+        Some(value) if value.starts_with('-') => {
+            Err(format!("неизвестный параметр {value:?}").into())
+        }
+        _ => Err(format!(
+            "неизвестная подкоманда templates {:?}; доступны list, remove и update",
+            action
+        )
+        .into()),
+    }
+}
+
+/// Печатает краткую справку по команде `templates`.
+fn print_templates_help() {
+    println!(
+        "Использование:\n  latex-compiler templates [list]\n  latex-compiler templates remove ИМЯ [--yes]\n  latex-compiler templates update [ИМЯ]"
+    );
+}
+
+/// Удаляет пользовательский шаблон после подтверждения.
+fn run_templates_remove(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let mut name = None;
+    let mut confirmed = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--yes" | "-y") => confirmed = true,
+            Some("--help" | "-h") => {
+                print_templates_help();
+                return Ok(());
+            }
+            Some(value) if value.starts_with('-') => {
+                return Err(format!("неизвестный параметр {value:?}").into());
+            }
+            _ if name.is_none() => {
+                name = Some(
+                    arg.into_string()
+                        .map_err(|_| "имя шаблона должно быть в кодировке UTF-8")?,
+                );
+            }
+            _ => return Err("лишний аргумент командной строки".into()),
+        }
+    }
+    let name = name.ok_or("после templates remove ожидается имя шаблона")?;
+    if templates::is_builtin_template(&name)? {
+        return Err(format!(
+            "встроенный шаблон «{name}» защищён от удаления; для обновления используйте templates update"
+        )
+        .into());
+    }
+    if !confirmed {
+        eprint!("Удалить шаблон «{name}»? [y/N] ");
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        let answer = answer.trim().to_lowercase();
+        if !matches!(answer.as_str(), "y" | "yes" | "д" | "да") {
+            return Err("удаление шаблона отменено".into());
+        }
+    }
+    let removed = templates::remove_template(&name)?;
+    println!(
+        "Шаблон «{}» удалён из {}.",
+        removed.id,
+        removed.path.display()
+    );
+    Ok(())
+}
+
+/// Обновляет встроенные шаблоны в пользовательском каталоге.
+fn run_templates_update(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let mut name = None;
+    for arg in args {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                print_templates_help();
+                return Ok(());
+            }
+            Some(value) if value.starts_with('-') => {
+                return Err(format!("неизвестный параметр {value:?}").into());
+            }
+            _ if name.is_none() => {
+                name = Some(
+                    arg.into_string()
+                        .map_err(|_| "имя шаблона должно быть в кодировке UTF-8")?,
+                );
+            }
+            _ => return Err("лишний аргумент командной строки".into()),
+        }
+    }
+    let updated = templates::update_templates(name.as_deref())?;
+    if updated.is_empty() {
+        println!("Встроенные шаблоны уже совпадают с комплектом.");
+    } else {
+        for info in updated {
+            println!(
+                "Шаблон «{}» обновлён в {}.",
+                info.id,
+                info.path.display()
+            );
+        }
+    }
     Ok(())
 }
 
