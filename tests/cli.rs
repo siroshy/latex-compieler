@@ -1898,6 +1898,106 @@ files:
     assert!(!footer.contains("PAGE"));
 }
 
+#[test]
+fn exports_pageref_autoref_object_lists_and_citation_ranges() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-refs-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Ссылки и списки
+code_style: code_style.yaml
+bibliography: refs.yaml
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(output.join("code_style.yaml"), "font: DejaVu Sans Mono\n").unwrap();
+    fs::write(
+        output.join("refs.yaml"),
+        "sources:\n  a: Источник A\n  b: Источник B\n  c: Источник C\n  d: Источник D\n  e: Источник E\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("plot.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r#"\structsection{Введение}
+См. \autoref{sec:second} и страницу \pageref{sec:second}.
+Цитаты: \cite{a,b,c}, \cite{a,b}, \cite[2-3]{c,d,e}.
+
+\pagebreak
+\section{Второй}\label{sec:second}
+На странице~\pageref{eq:one}. \autoref{eq:one}, \autoref{fig:one}, \autoref{tab:one}, \autoref{lst:one}.
+
+\begin{equation}
+  x = 1\label{eq:one}
+\end{equation}
+
+\begin{table}{Таблица один}{tab:one}
+A & B \\
+\end{table}
+
+\begin{code}{python}{Код}{lst:one}
+x = 1
+\end{code}
+
+\figure{plot.svg}{График}{fig:one}[width=20mm]
+
+\listoffigures
+\listoftables
+\listoflistings
+"#,
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "PAGEREF Target",
+        "рисунок 1",
+        "таблица 1",
+        "формула 1",
+        "листинг 1",
+        "раздел 1",
+        ">1–3</w:t>",
+        "с. 2-3",
+        "СПИСОК РИСУНКОВ",
+        "СПИСОК ТАБЛИЦ",
+        "СПИСОК ЛИСТИНГОВ",
+        "Рисунок 1 — График",
+        "Таблица 1 — Таблица один",
+        "Листинг 1 — Код",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(body.contains(r#"<w:instrText xml:space="preserve"> PAGEREF Target"#));
+    // У списка объектов должна быть сохранена страница из вёрстки PDF.
+    let list = body.find("СПИСОК РИСУНКОВ").unwrap();
+    let entry = body[list..].find("Рисунок 1 — График").unwrap() + list;
+    let paragraph_start = body[..entry].rfind("<w:p>").unwrap();
+    let paragraph_end = entry + body[entry..].find("</w:p>").unwrap();
+    assert!(body[paragraph_start..paragraph_end].contains(">2</w:t>"));
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
