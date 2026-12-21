@@ -90,6 +90,44 @@ struct Manifest {
     typography: Typography,
     #[serde(default)]
     metadata: MetadataInput,
+    #[serde(default)]
+    variables: BTreeMap<String, VariableValue>,
+}
+
+/// Скалярное значение переменной проекта.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VariableValue {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    String(String),
+}
+
+impl VariableValue {
+    /// Преобразует скаляр в строку и отклоняет недопустимые значения.
+    fn into_string(self) -> Result<String> {
+        let text = match self {
+            Self::Bool(value) => value.to_string(),
+            Self::Int(value) => value.to_string(),
+            Self::Uint(value) => value.to_string(),
+            Self::Float(value) => {
+                if !value.is_finite() {
+                    return Err("значение должно быть конечным числом".into());
+                }
+                value.to_string()
+            }
+            Self::String(value) => value,
+        };
+        if text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            return Err("значение содержит недопустимые управляющие символы".into());
+        }
+        Ok(text)
+    }
 }
 
 /// Необработанные свойства документа из секции `metadata`.
@@ -104,11 +142,21 @@ struct MetadataInput {
 }
 
 /// Ключевые слова могут быть строкой или списком строк.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 enum KeywordsInput {
     Text(String),
     List(Vec<String>),
+}
+
+impl KeywordsInput {
+    /// Возвращает строковое представление ключевых слов для общих переменных.
+    fn as_text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::List(items) => items.join(", "),
+        }
+    }
 }
 
 /// Подключаемый исходник и необязательный уровень его первого обычного заголовка.
@@ -366,7 +414,39 @@ impl Project {
             );
         }
         let root = path.parent().unwrap_or_else(|| Path::new("."));
-        let title_page = manifest.title_page.resolve(root)?;
+        // Пользовательские переменные дополняются встроенным title и
+        // значениями явных полей metadata, чтобы титульник и свойства
+        // документа могли использовать одни и те же значения.
+        let mut variables = BTreeMap::new();
+        for (name, value) in manifest.variables {
+            if !valid_variable_name(&name) {
+                return Err(format!(
+                    "{}: некорректное имя переменной {name:?}",
+                    path.display()
+                )
+                .into());
+            }
+            if name == "title" {
+                return Err(format!(
+                    "{}: переменная title задаётся полем title и не может быть переопределена",
+                    path.display()
+                )
+                .into());
+            }
+            let value = value
+                .into_string()
+                .map_err(|error| format!("{}: переменная {name:?}: {error}", path.display()))?;
+            variables.insert(name, value);
+        }
+        variables.insert("title".to_owned(), manifest.title.clone());
+        for (name, value) in manifest.metadata.explicit_variables() {
+            variables.entry(name.to_owned()).or_insert(value);
+        }
+        let metadata = manifest
+            .metadata
+            .resolve(&variables)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let title_page = manifest.title_page.resolve(root, &variables)?;
         Ok(Self {
             title: manifest.title,
             title_page,
@@ -379,7 +459,7 @@ impl Project {
             code_style: manifest.code_style,
             bibliography: manifest.bibliography,
             typography: manifest.typography,
-            metadata: manifest.metadata.resolve()?,
+            metadata,
         })
     }
 
@@ -540,19 +620,46 @@ pub fn read_yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 impl MetadataInput {
+    /// Возвращает явно заданные свойства в виде общих переменных титульника.
+    fn explicit_variables(&self) -> Vec<(&'static str, String)> {
+        let mut result = Vec::new();
+        if let Some(author) = &self.author {
+            result.push(("author", author.clone()));
+        }
+        if let Some(keywords) = &self.keywords {
+            result.push(("keywords", keywords.as_text()));
+        }
+        if let Some(subject) = &self.subject {
+            result.push(("subject", subject.clone()));
+        }
+        if let Some(date) = &self.date {
+            result.push(("date", date.clone()));
+        }
+        if let Some(language) = &self.language {
+            result.push(("language", language.clone()));
+        }
+        result
+    }
+
     /// Проверяет свойства документа и нормализует дату и ключевые слова.
-    fn resolve(self) -> Result<DocumentMetadata> {
+    ///
+    /// Отсутствующее явное свойство берётся из одноимённой переменной
+    /// проекта. Дата также может быть задана переменной `year`.
+    fn resolve(&self, variables: &BTreeMap<String, String>) -> Result<DocumentMetadata> {
         let author = self
             .author
+            .clone()
+            .or_else(|| variables.get("author").cloned())
             .map(|value| checked_metadata_text(value, "metadata.author"))
             .transpose()?;
         let subject = self
             .subject
+            .clone()
+            .or_else(|| variables.get("subject").cloned())
             .map(|value| checked_metadata_text(value, "metadata.subject"))
             .transpose()?;
-        let keywords = self
-            .keywords
-            .map(|value| {
+        let keywords = match self.keywords.clone() {
+            Some(value) => {
                 let items = match value {
                     KeywordsInput::Text(text) => vec![text],
                     KeywordsInput::List(items) => items,
@@ -564,29 +671,27 @@ impl MetadataInput {
                 for item in items {
                     result.push(checked_metadata_text(item, "metadata.keywords")?);
                 }
-                Ok::<_, Box<dyn std::error::Error>>(result.join(", "))
-            })
-            .transpose()?;
+                Some(result.join(", "))
+            }
+            None => variables
+                .get("keywords")
+                .cloned()
+                .map(|value| checked_metadata_text(value, "metadata.keywords"))
+                .transpose()?,
+        };
         let date = self
             .date
+            .clone()
+            .or_else(|| variables.get("date").cloned())
+            .or_else(|| variables.get("year").cloned())
             .map(|value| parse_metadata_date(&value))
             .transpose()?;
-        let language = match self.language {
-            Some(value) => {
-                let value = value.trim();
-                if value.is_empty()
-                    || value.chars().any(char::is_control)
-                    || !value
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-                {
-                    return Err(
-                        "metadata.language должен быть непустым кодом языка, например ru-RU"
-                            .into(),
-                    );
-                }
-                value.to_owned()
-            }
+        let language = match self
+            .language
+            .clone()
+            .or_else(|| variables.get("language").cloned())
+        {
+            Some(value) => checked_metadata_language(&value)?,
             None => "ru-RU".to_owned(),
         };
         Ok(DocumentMetadata {
@@ -597,6 +702,29 @@ impl MetadataInput {
             language,
         })
     }
+}
+
+/// Проверяет и нормализует код языка свойств документа.
+fn checked_metadata_language(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().any(char::is_control)
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return Err("metadata.language должен быть непустым кодом языка, например ru-RU".into());
+    }
+    Ok(value.to_owned())
+}
+
+/// Проверяет имя переменной: буква или `_`, затем буквы, цифры и `_`.
+pub fn valid_variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
 /// Проверяет однострочное непустое текстовое свойство документа.

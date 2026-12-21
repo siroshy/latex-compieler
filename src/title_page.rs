@@ -7,8 +7,9 @@
 //! покрывают типовые элементы титульного листа по ГОСТ 7.32-2017.
 
 use crate::Result;
-use crate::config::{Align, read_yaml, valid_key};
+use crate::config::{Align, read_yaml, valid_key, valid_variable_name};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Предельная глубина вложенности строк колонок в титульнике.
@@ -102,14 +103,16 @@ impl Default for TitlePageInput {
 
 impl TitlePageInput {
     /// Загружает внешний файл разметки или разбирает встроенное значение.
-    pub fn resolve(self, root: &Path) -> Result<TitlePage> {
+    pub fn resolve(self, root: &Path, variables: &BTreeMap<String, String>) -> Result<TitlePage> {
         match self {
             Self::Enabled(enabled) => Ok(TitlePage {
                 enabled,
                 blocks: Vec::new(),
             }),
-            Self::File(path) => read_yaml::<TitlePageSpec>(&root.join(path))?.resolve(),
-            Self::Inline(spec) => spec.resolve(),
+            Self::File(path) => {
+                read_yaml::<TitlePageSpec>(&root.join(path))?.resolve(variables)
+            }
+            Self::Inline(spec) => spec.resolve(variables),
         }
     }
 }
@@ -133,10 +136,14 @@ impl Default for TitlePageSpec {
 
 impl TitlePageSpec {
     /// Проверяет описание титульника и превращает его в блоки для экспортёров.
-    fn resolve(self) -> Result<TitlePage> {
+    fn resolve(self, variables: &BTreeMap<String, String>) -> Result<TitlePage> {
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for (index, block) in self.blocks.into_iter().enumerate() {
-            blocks.push(block.resolve(format!("блок титульной страницы №{}", index + 1), 0)?);
+            blocks.push(block.resolve(
+                format!("блок титульной страницы №{}", index + 1),
+                0,
+                variables,
+            )?);
         }
         Ok(TitlePage {
             enabled: self.enabled,
@@ -254,7 +261,12 @@ fn collect_styles<'a>(blocks: &'a [TitlePageBlock], names: &mut Vec<&'a str>) {
 
 impl TitlePageBlockSpec {
     /// Выбирает вариант блока и проверяет его параметры.
-    fn resolve(self, context: String, depth: usize) -> Result<TitlePageBlock> {
+    fn resolve(
+        self,
+        context: String,
+        depth: usize,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<TitlePageBlock> {
         if depth > MAX_NESTING_DEPTH {
             return Err(format!("{context}: слишком глубокая вложенность блоков").into());
         }
@@ -269,6 +281,7 @@ impl TitlePageBlockSpec {
         ) {
             (Some(style), Some(text), None, None, None, None, None) => {
                 let style = checked_style(style, &context)?;
+                let text = substitute_variables(&text, variables, &context, "text")?;
                 let text =
                     normalize_title_text(&text).map_err(|error| format!("{context}: {error}"))?;
                 Ok(TitlePageBlock::Text { style, text })
@@ -278,10 +291,14 @@ impl TitlePageBlockSpec {
                 Ok(TitlePageBlock::Spacer { mm })
             }
             (None, None, None, Some(rule), None, None, None) => rule.resolve(&context),
-            (None, None, None, None, Some(row), None, None) => row.resolve(context, depth + 1),
-            (None, None, None, None, None, Some(signature), None) => signature.resolve(&context),
+            (None, None, None, None, Some(row), None, None) => {
+                row.resolve(context, depth + 1, variables)
+            }
+            (None, None, None, None, None, Some(signature), None) => {
+                signature.resolve(&context, variables)
+            }
             (None, None, None, None, None, None, Some(approval)) => {
-                approval.resolve(&context, depth + 1)
+                approval.resolve(&context, depth + 1, variables)
             }
             _ => Err(format!(
                 "{context}: укажи style и text, spacer_mm, rule, row, signature или approval"
@@ -311,7 +328,12 @@ impl RuleSpec {
 
 impl RowSpec {
     /// Проверяет геометрию строки и рекурсивно разбирает колонки.
-    fn resolve(self, context: String, depth: usize) -> Result<TitlePageBlock> {
+    fn resolve(
+        self,
+        context: String,
+        depth: usize,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<TitlePageBlock> {
         let width_mm = self
             .width_mm
             .map(|value| check_positive(value, "row.width_mm", &context))
@@ -330,7 +352,7 @@ impl RowSpec {
             let mut blocks = Vec::with_capacity(column.blocks.len());
             for (block_index, block) in column.blocks.into_iter().enumerate() {
                 let block_context = format!("{column_context}, блок {}", block_index + 1);
-                blocks.push(block.resolve(block_context, depth)?);
+                blocks.push(block.resolve(block_context, depth, variables)?);
             }
             columns.push(TitlePageColumn { width, blocks });
         }
@@ -345,20 +367,29 @@ impl RowSpec {
 
 impl SignatureSpec {
     /// Проверяет реквизиты подписи и задаёт ширины её колонок.
-    fn resolve(self, context: &str) -> Result<TitlePageBlock> {
+    fn resolve(
+        self,
+        context: &str,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<TitlePageBlock> {
         let style = checked_style(self.style, context)?;
         let role = self
             .role
-            .map(|value| {
-                normalize_title_text(&value).map_err(|error| format!("{context}: {error}"))
+            .map(|value| -> Result<String> {
+                let value = substitute_variables(&value, variables, context, "role")?;
+                normalize_title_text(&value)
+                    .map_err(|error| format!("{context}: {error}").into())
             })
             .transpose()?;
-        let name = normalize_title_text(&self.name)
+        let name = substitute_variables(&self.name, variables, context, "name")?;
+        let name = normalize_title_text(&name)
             .map_err(|error| format!("{context}: имя подписанта: {error}"))?;
         let date = self
             .date
-            .map(|value| {
-                normalize_title_text(&value).map_err(|error| format!("{context}: дата: {error}"))
+            .map(|value| -> Result<String> {
+                let value = substitute_variables(&value, variables, context, "date")?;
+                normalize_title_text(&value)
+                    .map_err(|error| format!("{context}: дата: {error}").into())
             })
             .transpose()?;
         let expected = if role.is_some() { 3 } else { 2 };
@@ -393,23 +424,36 @@ impl SignatureSpec {
 
 impl ApprovalSpec {
     /// Превращает гриф утверждения в строку из заголовка, должности и подписи.
-    fn resolve(self, context: &str, depth: usize) -> Result<TitlePageBlock> {
+    fn resolve(
+        self,
+        context: &str,
+        depth: usize,
+        variables: &BTreeMap<String, String>,
+    ) -> Result<TitlePageBlock> {
         let style = checked_style(self.style, context)?;
         let heading_style = self
             .heading_style
             .map(|value| checked_style(value, context))
             .transpose()?
             .unwrap_or_else(|| style.clone());
-        let heading = normalize_title_text(self.heading.as_deref().unwrap_or("УТВЕРЖДАЮ"))
+        let heading = self
+            .heading
+            .unwrap_or_else(|| "УТВЕРЖДАЮ".to_owned());
+        let heading = substitute_variables(&heading, variables, context, "heading")?;
+        let heading = normalize_title_text(&heading)
             .map_err(|error| format!("{context}: заголовок утверждения: {error}"))?;
-        let role = normalize_title_text(&self.role)
+        let role = substitute_variables(&self.role, variables, context, "role")?;
+        let role = normalize_title_text(&role)
             .map_err(|error| format!("{context}: должность: {error}"))?;
-        let name = normalize_title_text(&self.name)
+        let name = substitute_variables(&self.name, variables, context, "name")?;
+        let name = normalize_title_text(&name)
             .map_err(|error| format!("{context}: имя подписанта: {error}"))?;
         let date = self
             .date
-            .map(|value| {
-                normalize_title_text(&value).map_err(|error| format!("{context}: дата: {error}"))
+            .map(|value| -> Result<String> {
+                let value = substitute_variables(&value, variables, context, "date")?;
+                normalize_title_text(&value)
+                    .map_err(|error| format!("{context}: дата: {error}").into())
             })
             .transpose()?;
         let width_mm = self.width_mm.unwrap_or(DEFAULT_APPROVAL_WIDTH_MM);
@@ -452,6 +496,45 @@ impl ApprovalSpec {
         }
         Ok(block)
     }
+}
+
+/// Подставляет переменные вида `{{ имя }}` в одно текстовое поле блока.
+///
+/// Значения вставляются один раз и не раскрываются повторно. Неизвестная
+/// переменная, недопустимое имя и незакрытая подстановка дают ошибку с
+/// указанием блока и поля.
+fn substitute_variables(
+    value: &str,
+    variables: &BTreeMap<String, String>,
+    context: &str,
+    field: &str,
+) -> Result<String> {
+    let mut result = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("{{") {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(format!("{context}: поле {field}: незакрытая подстановка переменной").into());
+        };
+        let name = after[..end].trim();
+        if !valid_variable_name(name) {
+            return Err(format!(
+                "{context}: поле {field}: некорректное имя переменной {name:?}"
+            )
+            .into());
+        }
+        let Some(replacement) = variables.get(name) else {
+            return Err(format!(
+                "{context}: поле {field}: неизвестная переменная {name:?}"
+            )
+            .into());
+        };
+        result.push_str(replacement);
+        rest = &after[end + 2..];
+    }
+    result.push_str(rest);
+    Ok(result)
 }
 
 /// Проверяет имя стиля и возвращает его для сохранения в модели.
