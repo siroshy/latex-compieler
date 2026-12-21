@@ -12,4 +12,5 @@ serde_yaml_ng = "0.10"
 cairo-rs = { version = "0.21", features = ["pdf", "v1_16"] }
 pangocairo = "0.21"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+resvg = "0.44"
 zip = { version = "4", default-features = false, features = ["deflate"] }

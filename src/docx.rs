@@ -170,19 +170,15 @@ impl Word<'_> {
                     image,
                     caption,
                     target,
+                    width_mm,
+                    height_mm,
                 } => {
                     let mut png = Cursor::new(Vec::new());
                     image.write_to(&mut png, ImageFormat::Png)?;
                     self.images.push(png.into_inner());
                     let id = self.images.len();
-                    let natural_width = f64::from(image.width()) * 0.75;
-                    let natural_height = f64::from(image.height()) * 0.75;
-                    let max_height = text_height(doc) * 0.7;
-                    let scale = (self.page_width / natural_width)
-                        .min(max_height / natural_height)
-                        .min(1.0);
-                    let cx = emu(natural_width * scale);
-                    let cy = emu(natural_height * scale);
+                    let cx = emu(pt(*width_mm));
+                    let cy = emu(pt(*height_mm));
                     let drawing = format!(
                         r#"<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Рисунок {id}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="{id}" name="Рисунок {id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="Image{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
                     );
@@ -1491,9 +1487,4 @@ fn text_width(doc: &Document) -> f64 {
         - doc.project.page.margins_mm.right)
 }
 
-/// Возвращает высоту текстовой области страницы в пунктах.
-fn text_height(doc: &Document) -> f64 {
-    pt(doc.project.page.format.dimensions_mm().1
-        - doc.project.page.margins_mm.top
-        - doc.project.page.margins_mm.bottom)
-}
+

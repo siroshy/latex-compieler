@@ -12,7 +12,7 @@ use crate::code::Token;
 use crate::config::{EquationNumbering, Project, ResolvedStyles};
 use crate::markup::{self, Cell, Inline, List, ListEntry, SourceBlock};
 use crate::math::{Math, MatrixKind};
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageFormat};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -55,6 +55,8 @@ pub enum BlockKind {
         image: DynamicImage,
         caption: Vec<Inline>,
         target: Target,
+        width_mm: f64,
+        height_mm: f64,
     },
     Table {
         rows: Vec<Vec<Cell>>,
@@ -147,8 +149,15 @@ impl Document {
         }
 
         // Сначала регистрируем все цели, в том числе из последующих файлов.
+        let (page_width_mm, page_height_mm) = project.page.format.dimensions_mm();
         let mut assembly = Assembly {
             equation_numbering: project.numbering.equations,
+            text_width_mm: page_width_mm
+                - project.page.margins_mm.left
+                - project.page.margins_mm.right,
+            text_height_mm: page_height_mm
+                - project.page.margins_mm.top
+                - project.page.margins_mm.bottom,
             ..Assembly::default()
         };
         for entry in &project.files {
@@ -250,6 +259,8 @@ struct Assembly {
     references: BTreeMap<String, Target>,
     sections: [usize; 9],
     equation_numbering: EquationNumbering,
+    text_width_mm: f64,
+    text_height_mm: f64,
     equations: usize,
     section_equations: usize,
     figures: usize,
@@ -347,9 +358,18 @@ impl Assembly {
                 path,
                 caption,
                 label,
+                options,
             } => {
                 let path = source.parent().unwrap_or_else(|| Path::new(".")).join(path);
                 let image = load_figure(&path)?;
+                let natural_width_mm = pixels_to_mm(image.width());
+                let natural_height_mm = pixels_to_mm(image.height());
+                let (width_mm, height_mm) = options.resolve(
+                    natural_width_mm,
+                    natural_height_mm,
+                    self.text_width_mm,
+                    self.text_height_mm * 0.7,
+                );
                 self.figures += 1;
                 let target =
                     self.target(TargetKind::Figure, self.figures.to_string(), Some(label))?;
@@ -357,6 +377,8 @@ impl Assembly {
                     image,
                     caption,
                     target,
+                    width_mm,
+                    height_mm,
                 }
             }
             SourceBlock::Table {
@@ -430,16 +452,65 @@ impl Assembly {
     }
 }
 
-/// Определяет формат PNG или JPEG по содержимому и декодирует изображение.
+/// Переводит размер растра в миллиметры при разрешении 96 DPI.
+fn pixels_to_mm(pixels: u32) -> f64 {
+    f64::from(pixels) * 0.75 * 25.4 / 72.0
+}
+
+/// Определяет формат PNG, JPEG или SVG и декодирует изображение в общий растр.
 fn load_figure(path: &Path) -> Result<DynamicImage> {
     let load = || -> Result<DynamicImage> {
-        let reader = ImageReader::open(path)?.with_guessed_format()?;
-        if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
-            return Err("поддерживаются рисунки PNG и JPEG".into());
+        let bytes = std::fs::read(path)?;
+        let format = image::guess_format(&bytes).ok();
+        match format {
+            Some(format @ (ImageFormat::Png | ImageFormat::Jpeg)) => {
+                Ok(image::load_from_memory_with_format(&bytes, format)?)
+            }
+            _ if looks_like_svg(&bytes) => load_svg(&bytes, path),
+            _ => Err("поддерживаются рисунки PNG, JPEG и SVG".into()),
         }
-        Ok(reader.decode()?)
     };
     load().map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+/// Проверяет, похоже ли содержимое файла на SVG-документ.
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && text.contains("<svg"))
+}
+
+/// Растеризует SVG в общий формат изображения для PDF и DOCX.
+///
+/// Поддерживаются векторные и растровые элементы, которые умеет разбирать
+/// `resvg`; скрипты и внешние сетевые ресурсы не выполняются. Слишком большой
+/// холст отклоняется до выделения памяти, а ошибки разбора содержат причину.
+fn load_svg(bytes: &[u8], path: &Path) -> Result<DynamicImage> {
+    const MAX_SVG_PIXELS: u64 = 50_000_000;
+    let source = std::str::from_utf8(bytes).map_err(|_| "SVG должен быть в кодировке UTF-8")?;
+    let mut options = resvg::usvg::Options::default();
+    options.resources_dir = path.parent().map(Path::to_path_buf);
+    options.fontdb_mut().load_system_fonts();
+    let tree = resvg::usvg::Tree::from_str(source, &options)
+        .map_err(|error| format!("не удалось разобрать SVG: {error}"))?;
+    let size = tree.size().to_int_size();
+    if size.width() == 0 || size.height() == 0 {
+        return Err("SVG имеет нулевой размер".into());
+    }
+    if u64::from(size.width()) * u64::from(size.height()) > MAX_SVG_PIXELS {
+        return Err("SVG слишком большой для растеризации".into());
+    }
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())
+        .ok_or("не удалось выделить память для SVG")?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::default(),
+        &mut pixmap.as_mut(),
+    );
+    let pixels = pixmap.take();
+    let image = image::RgbaImage::from_raw(size.width(), size.height(), pixels)
+        .ok_or("не удалось получить растр SVG")?;
+    Ok(DynamicImage::ImageRgba8(image))
 }
 
 /// Состояние второго прохода с нумерацией цитат и сносок.

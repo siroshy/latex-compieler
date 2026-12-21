@@ -545,19 +545,19 @@ impl<'a> Layout<'a> {
                 image,
                 caption,
                 target,
+                width_mm,
+                height_mm,
             } => {
                 let caption = self.caption("Рисунок", caption, target, doc.styles.caption.align)?;
-                let natural_width = f64::from(image.width()) * 0.75;
-                let natural_height = f64::from(image.height()) * 0.75;
                 let max_height = ((self.bottom - self.top) * 0.7)
                     .min(self.bottom - self.top - caption.height() - 10.0);
                 if max_height < 1.0 {
                     return Err("слишком длинная подпись к рисунку".into());
                 }
-                let scale = (self.width / natural_width)
-                    .min(max_height / natural_height)
+                let scale = (max_height / pt(*height_mm))
+                    .min(self.width / pt(*width_mm))
                     .min(1.0);
-                let (width, height) = (natural_width * scale, natural_height * scale);
+                let (width, height) = (pt(*width_mm) * scale, pt(*height_mm) * scale);
                 self.ensure(height + caption.height() + 10.0, 0.0)?;
                 self.destination(target.bookmark());
                 let x = self.left + (self.width - width) / 2.0;

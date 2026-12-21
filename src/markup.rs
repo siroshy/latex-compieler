@@ -65,6 +65,7 @@ pub enum SourceBlock {
         path: PathBuf,
         caption: Vec<Inline>,
         label: String,
+        options: FigureOptions,
     },
     Table {
         rows: Vec<Vec<Cell>>,
@@ -80,6 +81,50 @@ pub enum SourceBlock {
     List(List),
     Bibliography,
     PageBreak,
+}
+
+/// Параметры размера рисунка из необязательного аргумента `[width=80mm]`.
+#[derive(Default)]
+pub struct FigureOptions {
+    pub width_mm: Option<f64>,
+    pub height_mm: Option<f64>,
+    pub scale: Option<f64>,
+}
+
+impl FigureOptions {
+    /// Масштабирует естественный размер с сохранением пропорций и ограничений.
+    ///
+    /// Явные ширина и высота вместе задают область, в которую вписывается
+    /// рисунок; недостающая сторона вычисляется пропорционально. Затем
+    /// результат дополнительно уменьшается до максимальных размеров области.
+    pub fn resolve(
+        &self,
+        natural_width_mm: f64,
+        natural_height_mm: f64,
+        max_width_mm: f64,
+        max_height_mm: f64,
+    ) -> (f64, f64) {
+        let mut width = natural_width_mm;
+        let mut height = natural_height_mm;
+        if let Some(scale) = self.scale {
+            width *= scale;
+            height *= scale;
+        }
+        let target = match (self.width_mm, self.height_mm) {
+            (Some(target_width), Some(target_height)) => {
+                (target_width / width).min(target_height / height)
+            }
+            (Some(target_width), None) => target_width / width,
+            (None, Some(target_height)) => target_height / height,
+            (None, None) => 1.0,
+        };
+        width *= target;
+        height *= target;
+        let fit = (max_width_mm / width)
+            .min(max_height_mm / height)
+            .min(1.0);
+        (width * fit, height * fit)
+    }
 }
 
 /// Раскрывает и разбирает источник с общей для проекта таблицей команд.
@@ -177,11 +222,14 @@ impl Parser<'_> {
                 let mut caption = parse_inline(group(&mut tail)?, false, 0)?;
                 self.transform_inlines(&mut caption);
                 let label = key(group(&mut tail)?)?.to_owned();
+                let raw_options = optional_bracket(&mut tail)?;
                 require_empty(tail)?;
+                let options = parse_figure_options(raw_options)?;
                 SourceBlock::Figure {
                     path,
                     caption,
                     label,
+                    options,
                 }
             }
             Some("begin") => {
@@ -411,6 +459,98 @@ fn parse_equation(expression: &str) -> Result<SourceBlock> {
         math: math::parse(&math)?,
         labels: vec![label],
     })
+}
+
+/// Считывает необязательный аргумент в квадратных скобках из остатка строки.
+fn optional_bracket<'a>(input: &mut &'a str) -> Result<Option<&'a str>> {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('[') {
+        return Ok(None);
+    }
+    let tail = &trimmed[1..];
+    let end = tail.find(']').ok_or("не закрыта квадратная скобка")?;
+    let content = &tail[..end];
+    *input = &tail[end + 1..];
+    Ok(Some(content))
+}
+
+/// Разбирает параметры рисунка `width`, `height` и `scale`.
+fn parse_figure_options(raw: Option<&str>) -> Result<FigureOptions> {
+    let Some(raw) = raw else {
+        return Ok(FigureOptions::default());
+    };
+    if raw.trim().is_empty() {
+        return Err("пустые параметры рисунка".into());
+    }
+    let mut options = FigureOptions::default();
+    for item in raw.split(';').flat_map(|part| part.split(',')) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (name, value) = item
+            .split_once('=')
+            .ok_or_else(|| format!("параметр рисунка {item:?} должен иметь вид имя=значение"))?;
+        let name = name.trim();
+        let value = value.trim();
+        match name {
+            "width" => {
+                if options.width_mm.replace(parse_length_mm(value, "width")?).is_some() {
+                    return Err("параметр рисунка width указан повторно".into());
+                }
+            }
+            "height" => {
+                if options
+                    .height_mm
+                    .replace(parse_length_mm(value, "height")?)
+                    .is_some()
+                {
+                    return Err("параметр рисунка height указан повторно".into());
+                }
+            }
+            "scale" => {
+                let scale = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("некорректный масштаб рисунка {value:?}"))?;
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err("scale рисунка должен быть положительным конечным числом".into());
+                }
+                if options.scale.replace(scale).is_some() {
+                    return Err("параметр рисунка scale указан повторно".into());
+                }
+            }
+            other => return Err(format!("неизвестный параметр рисунка {other:?}").into()),
+        }
+    }
+    if options.scale.is_some() && (options.width_mm.is_some() || options.height_mm.is_some()) {
+        return Err("параметр scale нельзя сочетать с width или height".into());
+    }
+    Ok(options)
+}
+
+/// Переводит размер в миллиметры, поддерживая суффиксы mm, cm, pt и in.
+fn parse_length_mm(value: &str, name: &str) -> Result<f64> {
+    let lower = value.trim().to_ascii_lowercase();
+    let (number, factor) = if let Some(number) = lower.strip_suffix("mm") {
+        (number, 1.0)
+    } else if let Some(number) = lower.strip_suffix("cm") {
+        (number, 10.0)
+    } else if let Some(number) = lower.strip_suffix("pt") {
+        (number, 25.4 / 72.0)
+    } else if let Some(number) = lower.strip_suffix("in") {
+        (number, 25.4)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    let number = number
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("некорректный размер {name} рисунка {value:?}"))?;
+    let result = number * factor;
+    if !result.is_finite() || result <= 0.0 {
+        return Err(format!("размер {name} рисунка должен быть положительным").into());
+    }
+    Ok(result)
 }
 
 /// Проверяет, что после заголовка находится только необязательная метка.
