@@ -1998,6 +1998,92 @@ x = 1
     assert!(body[paragraph_start..paragraph_end].contains(">2</w:t>"));
 }
 
+#[test]
+fn applies_docx_overrides_and_warns_about_unpredictable_layout() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-docx-settings-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(output.join("text.tex"), "Текст.\n").unwrap();
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Настройки DOCX
+docx:
+  page:
+    format: a3
+    margins_mm: { top: 10, right: 10, bottom: 10, left: 10 }
+  styles:
+    body:
+      font: Arial
+      size_pt: 12
+      line_spacing: 1
+      first_line_mm: 0
+    headings:
+      1:
+        size_pt: 16
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--format", "docx", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let docx = fs::read(output.join("build/project.docx")).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("Предупреждение"));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap();
+    let mut styles = String::new();
+    archive
+        .by_name("word/styles.xml")
+        .unwrap()
+        .read_to_string(&mut styles)
+        .unwrap();
+    let normal = styles
+        .find(r#"w:styleId="Normal""#)
+        .map(|start| &styles[start..styles[start..].find("</w:style>").unwrap() + start])
+        .unwrap();
+    assert!(normal.contains(r#"w:ascii="Arial""#));
+    assert!(normal.contains(r#"<w:sz w:val="24"/>"#));
+    let body = document_xml(&docx);
+    assert!(body.contains(r#"<w:pgSz w:w="16838" w:h="23811"/>"#));
+    assert!(body.contains(
+        r#"<w:pgMar w:top="567" w:right="567" w:bottom="567" w:left="567""#
+    ));
+
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Предупреждение DOCX
+styles:
+  body:
+    font: Liberation Serif
+    size_pt: 13.3
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    let warned = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--format", "docx", "--out-dir", "warn"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+    assert!(
+        warned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warned.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&warned.stderr);
+    assert!(stderr.contains("Предупреждение"), "{stderr}");
+    assert!(stderr.contains("обновите поля"), "{stderr}");
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
