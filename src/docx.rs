@@ -29,6 +29,80 @@ const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 
+/// Возвращает предупреждения о риске расхождения вёрстки DOCX в Word.
+///
+/// Word пересчитывает поля и переносит строки по установленным шрифтам,
+/// поэтому для нестандартных гарнитур и дробных размеров, которые Word
+/// округляет до полупунктов или до долей строки, сборка предупреждает о
+/// возможном расхождении с PDF и рекомендует обновить поля после открытия.
+pub fn layout_warnings(document: &Document) -> Vec<String> {
+    const STANDARD_FONTS: &[&str] = &[
+        "Times New Roman",
+        "Arial",
+        "Calibri",
+        "Cambria",
+        "Cambria Math",
+        "Courier New",
+        "Symbol",
+        "Tahoma",
+        "Verdana",
+    ];
+    let styles = &document.docx_styles;
+    let mut all_styles = vec![
+        &styles.body,
+        &styles.structural_heading,
+        &styles.table,
+        &styles.caption,
+        &styles.source,
+        &styles.footnote,
+        &styles.bibliography,
+    ];
+    all_styles.extend(styles.headings.iter());
+    all_styles.extend(styles.named.values());
+    let mut fonts = std::collections::BTreeSet::new();
+    let mut rounded_sizes = std::collections::BTreeSet::new();
+    let mut rounded_spacing = false;
+    for style in all_styles {
+        fonts.insert(style.font.clone());
+        let half_points = style.size_pt * 2.0;
+        if (half_points - half_points.round()).abs() > 1e-6 {
+            rounded_sizes.insert(style.size_pt.to_string());
+        }
+        let lines = style.line_spacing * 240.0;
+        if (lines - lines.round()).abs() > 1e-6 {
+            rounded_spacing = true;
+        }
+    }
+    if let Some(code) = &styles.code {
+        fonts.insert(code.font.clone());
+    }
+    fonts.insert(styles.math_font.clone());
+    let unusual_fonts = fonts
+        .into_iter()
+        .filter(|font| !STANDARD_FONTS.contains(&font.as_str()))
+        .collect::<Vec<_>>();
+    if unusual_fonts.is_empty() && rounded_sizes.is_empty() && !rounded_spacing {
+        return Vec::new();
+    }
+    let mut details = Vec::new();
+    if !unusual_fonts.is_empty() {
+        details.push(format!("шрифты: {}", unusual_fonts.join(", ")));
+    }
+    if !rounded_sizes.is_empty() {
+        details.push(format!(
+            "размеры округляются Word: {}",
+            rounded_sizes.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if rounded_spacing {
+        details.push("межстрочный интервал округляется Word".to_owned());
+    }
+    vec![format!(
+        "вёрстка DOCX может отличаться от PDF ({}). После открытия в Word обновите поля (Ctrl+A, F9), чтобы пересчитать оглавление, ссылки и номера страниц.",
+        details.join("; ")
+    )]
+}
+
 /// Формирует DOCX в памяти из проверенной модели документа.
 pub fn render(document: &Document) -> Result<Vec<u8>> {
     let page_numbers = if document.project.contents.enabled {
@@ -141,12 +215,13 @@ fn first_page_shows_number(document: &Document) -> bool {
 
 /// Ширина текстовой области для указанной ориентации страницы.
 fn page_text_width(document: &Document, landscape: bool) -> f64 {
-    let page = &document.project.page;
-    let (mut width, mut height) = page.format.dimensions_mm();
+    let (mut width, mut height) = document.project.docx_format.dimensions_mm();
     if landscape {
         std::mem::swap(&mut width, &mut height);
     }
-    pt(width - page.margins_mm.left - page.margins_mm.right)
+    pt(width
+        - document.project.docx_margins_mm.left
+        - document.project.docx_margins_mm.right)
 }
 
 /// Сборщик основного XML и ресурсов, на которые он ссылается.
@@ -417,11 +492,11 @@ impl Word<'_> {
     fn section_properties(&self) -> String {
         let doc = self.document;
         let page = &doc.project.page;
-        let (mut width, mut height) = page.format.dimensions_mm();
+        let (mut width, mut height) = doc.project.docx_format.dimensions_mm();
         if self.section_landscape {
             std::mem::swap(&mut width, &mut height);
         }
-        let m = &page.margins_mm;
+        let m = &doc.project.docx_margins_mm;
         let mut references = String::new();
         if !page.header.is_empty() {
             references.push_str(r#"<w:headerReference w:type="default" r:id="Header"/>"#);
@@ -575,7 +650,7 @@ impl Word<'_> {
     /// длинной строки в Word не дублирует её номер. Цвета, начертание, фон,
     /// рамка и отступы берутся из `code_style.yaml`.
     fn code(&self, out: &mut String, tokens: &[Vec<Token>]) -> Result<()> {
-        let Some(style) = self.document.styles.code.as_ref() else {
+        let Some(style) = self.document.docx_styles.code.as_ref() else {
             return Err("для блока code укажите code_style в project.yaml".into());
         };
         let total_width = twips(self.page_width);
@@ -891,7 +966,7 @@ impl Word<'_> {
             "Settings",
             "settings",
             "settings",
-            &format!(r#"<w:settings xmlns:w="{W}" xmlns:m="{M}"><w:updateFields w:val="true"/><m:mathPr><m:mathFont m:val="{}"/></m:mathPr></w:settings>"#, xml(&doc.styles.math_font)),
+            &format!(r#"<w:settings xmlns:w="{W}" xmlns:m="{M}"><w:updateFields w:val="true"/><m:mathPr><m:mathFont m:val="{}"/></m:mathPr></w:settings>"#, xml(&doc.docx_styles.math_font)),
             &mut relationships,
             &mut types,
         )?;
@@ -1154,7 +1229,7 @@ impl Word<'_> {
             .enumerate()
             .map(|(index, cell)| cell + if index + 1 == count { 0 } else { gap })
             .collect::<Vec<_>>();
-        let style = &self.document.styles.named[&signature.style];
+        let style = &self.document.docx_styles.named[&signature.style];
         let before = twips(style.before_pt);
         let after = twips(style.after_pt);
         let style_id = format!("Named_{}", signature.style);
@@ -1352,7 +1427,7 @@ impl Package {
 /// Стили заголовков содержат уровни структуры, используемые Word для
 /// навигации и обновления оглавления.
 fn styles(doc: &Document) -> String {
-    let s = &doc.styles;
+    let s = &doc.docx_styles;
     let language = doc.project.metadata.language.as_str();
     let mut out = format!(r#"<w:styles xmlns:w="{W}">"#);
     style(&mut out, "Normal", &s.body, "", true, language);
@@ -1524,7 +1599,7 @@ fn numbering(doc: &Document, list_numbering: &[ListNumbering]) -> String {
             .map(|level| format!("%{level}"))
             .collect::<Vec<_>>()
             .join(".");
-        let indent = twips(pt(doc.styles.heading(index + 1).first_line_mm));
+        let indent = twips(pt(doc.docx_styles.heading(index + 1).first_line_mm));
         write!(out, r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="space"/><w:lvlText w:val="{number}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="0" w:firstLine="{indent}"/></w:pPr></w:lvl>"#).unwrap();
     }
     out.push_str("</w:abstractNum>");

@@ -26,6 +26,7 @@ pub const BIBLIOGRAPHY_TITLE: &str = "СПИСОК ИСПОЛЬЗОВАННЫХ 
 pub struct Document {
     pub project: Project,
     pub styles: ResolvedStyles,
+    pub docx_styles: ResolvedStyles,
     pub blocks: Vec<Block>,
     pub references: BTreeMap<String, Target>,
     pub citations: BTreeMap<String, usize>,
@@ -205,6 +206,7 @@ impl Document {
         let project = Project::load(path)?;
         let root = path.parent().unwrap_or_else(|| Path::new("."));
         let styles = project.resolve_styles(root)?;
+        let docx_styles = project.resolve_docx_styles(&styles)?;
         let sources_in_order = project
             .bibliography
             .as_ref()
@@ -282,6 +284,7 @@ impl Document {
         Ok(Self {
             project,
             styles,
+            docx_styles,
             blocks: assembly.blocks,
             citations: validation.citations,
             bibliography: validation.bibliography,

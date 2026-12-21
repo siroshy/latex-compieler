@@ -86,6 +86,11 @@ fn run() -> Result<()> {
     let project = project.unwrap_or_else(|| PathBuf::from("project.yaml"));
     let document = model::Document::load(&project)?;
     if build {
+        if formats.contains(&"docx") {
+            for warning in docx::layout_warnings(&document) {
+                eprintln!("Предупреждение: {warning}");
+            }
+        }
         let stem = project
             .file_stem()
             .ok_or("у файла проекта отсутствует имя")?;

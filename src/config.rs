@@ -33,6 +33,9 @@ pub struct Project {
     pub typography: Typography,
     pub metadata: DocumentMetadata,
     pub numbering: Numbering,
+    pub docx_format: Paper,
+    pub docx_margins_mm: Margins,
+    docx_styles: Styles,
 }
 
 /// Правила нумерации объектов и страниц документа.
@@ -140,6 +143,34 @@ struct Manifest {
     variables: BTreeMap<String, VariableValue>,
     #[serde(default)]
     numbering: Numbering,
+    #[serde(default)]
+    docx: DocxSettingsInput,
+}
+
+/// Необработанные переопределения стилей и страницы только для DOCX.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DocxSettingsInput {
+    page: DocxPageInput,
+    styles: Styles,
+}
+
+/// Необработанные параметры страницы DOCX.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DocxPageInput {
+    format: Option<Paper>,
+    margins_mm: Option<MarginsPatch>,
+}
+
+/// Частичное переопределение полей страницы DOCX.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MarginsPatch {
+    top: Option<f64>,
+    right: Option<f64>,
+    bottom: Option<f64>,
+    left: Option<f64>,
 }
 
 /// Скалярное значение переменной проекта.
@@ -259,7 +290,7 @@ impl FirstPage {
 }
 
 /// Поддерживаемые форматы листа в портретной ориентации.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Paper {
     A3,
@@ -280,7 +311,7 @@ impl Paper {
 }
 
 /// Поля листа в миллиметрах.
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Margins {
     pub top: f64,
@@ -423,6 +454,7 @@ impl StylePatch {
 ///
 /// Индекс в `headings` соответствует уровню минус один. Именованные стили
 /// доступны по ключу из команды `\style`.
+#[derive(Clone)]
 pub struct ResolvedStyles {
     pub body: Style,
     pub math_font: String,
@@ -492,6 +524,36 @@ impl Project {
             );
         }
         let root = path.parent().unwrap_or_else(|| Path::new("."));
+        let docx_format = manifest.docx.page.format.unwrap_or(manifest.page.format);
+        let mut docx_margins = manifest.page.margins_mm;
+        if let Some(patch) = &manifest.docx.page.margins_mm {
+            for (value, replacement) in [
+                (&mut docx_margins.top, patch.top),
+                (&mut docx_margins.right, patch.right),
+                (&mut docx_margins.bottom, patch.bottom),
+                (&mut docx_margins.left, patch.left),
+            ] {
+                if let Some(replacement) = replacement {
+                    *value = replacement;
+                }
+            }
+        }
+        let (docx_width, docx_height) = docx_format.dimensions_mm();
+        if [
+            docx_margins.top,
+            docx_margins.right,
+            docx_margins.bottom,
+            docx_margins.left,
+        ]
+        .into_iter()
+        .any(|value| !value.is_finite() || value < 0.0)
+            || docx_width - docx_margins.left - docx_margins.right < 25.0
+            || docx_height - docx_margins.top - docx_margins.bottom < 25.0
+        {
+            return Err(
+                "поля страницы DOCX должны оставлять область текста не меньше 25 × 25 мм".into(),
+            );
+        }
         // Пользовательские переменные дополняются встроенным title и
         // значениями явных полей metadata, чтобы титульник и свойства
         // документа могли использовать одни и те же значения.
@@ -539,6 +601,9 @@ impl Project {
             typography: manifest.typography,
             metadata,
             numbering: manifest.numbering,
+            docx_format,
+            docx_margins_mm: docx_margins,
+            docx_styles: manifest.docx.styles,
         })
     }
 
@@ -694,6 +759,86 @@ impl Project {
             named,
         })
     }
+    /// Применяет переопределения DOCX к уже разрешённым общим стилям.
+    ///
+    /// Секция `docx.styles` меняет только `styles.xml` и связанные расчёты
+    /// DOCX, не затрагивая PDF. Значения проверяются по геометрии страницы
+    /// DOCX, поэтому недопустимые переопределения дают ошибку манифеста.
+    pub fn resolve_docx_styles(&self, base: &ResolvedStyles) -> Result<ResolvedStyles> {
+        let mut resolved = base.clone();
+        if let Some(math_font) = &self.docx_styles.math_font {
+            if math_font.trim().is_empty() || math_font.chars().any(char::is_control) {
+                return Err("docx.styles.math_font содержит недопустимое имя гарнитуры".into());
+            }
+            resolved.math_font.clone_from(math_font);
+        }
+        self.docx_styles.body.apply(&mut resolved.body);
+        if self
+            .docx_styles
+            .headings
+            .keys()
+            .any(|level| !(1..=9).contains(level))
+        {
+            return Err("номера стилей заголовков DOCX должны быть от 1 до 9".into());
+        }
+        for (level, patch) in &self.docx_styles.headings {
+            patch.apply(&mut resolved.headings[usize::from(*level - 1)]);
+        }
+        self.docx_styles
+            .structural_heading
+            .apply(&mut resolved.structural_heading);
+        self.docx_styles.table.apply(&mut resolved.table);
+        self.docx_styles.caption.apply(&mut resolved.caption);
+        self.docx_styles.source.apply(&mut resolved.source);
+        self.docx_styles.footnote.apply(&mut resolved.footnote);
+        self.docx_styles
+            .bibliography
+            .apply(&mut resolved.bibliography);
+        let (width, height) = self.docx_format.dimensions_mm();
+        let text_width = width - self.docx_margins_mm.left - self.docx_margins_mm.right;
+        let text_height_pt = pt(height - self.docx_margins_mm.top - self.docx_margins_mm.bottom);
+        for (name, style) in [
+            ("body", &resolved.body),
+            ("structural_heading", &resolved.structural_heading),
+            ("table", &resolved.table),
+            ("caption", &resolved.caption),
+            ("source", &resolved.source),
+            ("footnote", &resolved.footnote),
+            ("bibliography", &resolved.bibliography),
+        ]
+        .into_iter()
+        .chain(
+            resolved
+                .headings
+                .iter()
+                .map(|style| ("docx.headings", style)),
+        ) {
+            validate_style_params(name, style, text_width, text_height_pt)?;
+        }
+        Ok(resolved)
+    }
+}
+
+/// Проверяет параметры разрешённого стиля относительно области текста.
+fn validate_style_params(
+    name: &str,
+    style: &Style,
+    text_width: f64,
+    text_height_pt: f64,
+) -> Result<()> {
+    if style.font.trim().is_empty()
+        || style.font.chars().any(char::is_control)
+        || !style.size_pt.is_finite()
+        || !(1.0..=163.0).contains(&style.size_pt)
+        || !style.line_spacing.is_finite()
+        || !(1.0..=4.0).contains(&style.line_spacing)
+        || !(0.0..text_width).contains(&style.first_line_mm)
+        || !(0.0..text_height_pt).contains(&style.before_pt)
+        || !(0.0..text_height_pt).contains(&style.after_pt)
+    {
+        return Err(format!("стиль {name:?} содержит недопустимые параметры").into());
+    }
+    Ok(())
 }
 
 /// Переводит миллиметры в типографские пункты, по 72 пункта на дюйм.
