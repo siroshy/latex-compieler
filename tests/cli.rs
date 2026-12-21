@@ -1267,6 +1267,93 @@ value = "в 5 кг"
     }
 }
 
+#[test]
+fn writes_document_metadata_to_pdf_and_docx_properties() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-metadata-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Проверка метаданных
+metadata:
+  author: Иван Петров
+  keywords: [отчёты, метрология]
+  subject: Измерения
+  date: 2026-05-17
+  language: en-US
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(output.join("text.tex"), "Текст.\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let docx = docx.unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap();
+    let mut core = String::new();
+    archive
+        .by_name("docProps/core.xml")
+        .unwrap()
+        .read_to_string(&mut core)
+        .unwrap();
+    let mut styles = String::new();
+    archive
+        .by_name("word/styles.xml")
+        .unwrap()
+        .read_to_string(&mut styles)
+        .unwrap();
+    for fragment in [
+        "<dc:title>Проверка метаданных</dc:title>",
+        "<dc:creator>Иван Петров</dc:creator>",
+        "<dc:subject>Измерения</dc:subject>",
+        "<cp:keywords>отчёты, метрология</cp:keywords>",
+        "<dc:language>en-US</dc:language>",
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-05-17T00:00:00Z</dcterms:created>"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-05-17T00:00:00Z</dcterms:modified>"#,
+    ] {
+        assert!(core.contains(fragment), "в core.xml нет {fragment:?}: {core}");
+    }
+    assert!(styles.contains(r#"<w:lang w:val="en-US"/>"#));
+    assert!(!styles.contains(r#"<w:lang w:val="ru-RU"/>"#));
+
+    for (metadata, expected) in [
+        ("date: 17.05.2026", "metadata.date"),
+        ("language: en US", "metadata.language"),
+        ("unknown: value", "unknown field"),
+    ] {
+        fs::write(
+            output.join("project.yaml"),
+            format!("title: Ошибка\nmetadata:\n  {metadata}\nfiles:\n  - path: text.tex\n"),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
