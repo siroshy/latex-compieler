@@ -31,6 +31,39 @@ pub struct Project {
     pub code_style: Option<PathBuf>,
     pub bibliography: Option<PathBuf>,
     pub typography: Typography,
+    pub metadata: DocumentMetadata,
+}
+
+/// Свойства документа для PDF и `core.xml` DOCX.
+#[derive(Clone, Default)]
+pub struct DocumentMetadata {
+    pub author: Option<String>,
+    pub keywords: Option<String>,
+    pub subject: Option<String>,
+    pub date: Option<MetadataDate>,
+    pub language: String,
+}
+
+/// Проверенная дата документа в формате W3CDTF.
+#[derive(Clone)]
+pub struct MetadataDate(String);
+
+impl MetadataDate {
+    /// Возвращает значение для `dcterms:created` и `dcterms:modified`.
+    pub fn w3c(&self) -> &str {
+        &self.0
+    }
+
+    /// Возвращает дату в формате PDF, ожидаемом Cairo.
+    pub fn pdf(&self) -> String {
+        // W3CDTF всегда имеет вид `YYYY-MM-DDTHH:MM:SSZ`; PDF использует `D:YYYYMMDDHHmmSSZ`.
+        let digits = self
+            .0
+            .chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .collect::<String>();
+        format!("D:{digits}Z")
+    }
 }
 
 /// Исходное содержимое `project.yaml` до загрузки внешней разметки титульника.
@@ -55,6 +88,27 @@ struct Manifest {
     bibliography: Option<PathBuf>,
     #[serde(default)]
     typography: Typography,
+    #[serde(default)]
+    metadata: MetadataInput,
+}
+
+/// Необработанные свойства документа из секции `metadata`.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MetadataInput {
+    author: Option<String>,
+    keywords: Option<KeywordsInput>,
+    subject: Option<String>,
+    date: Option<String>,
+    language: Option<String>,
+}
+
+/// Ключевые слова могут быть строкой или списком строк.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KeywordsInput {
+    Text(String),
+    List(Vec<String>),
 }
 
 /// Подключаемый исходник и необязательный уровень его первого обычного заголовка.
@@ -325,6 +379,7 @@ impl Project {
             code_style: manifest.code_style,
             bibliography: manifest.bibliography,
             typography: manifest.typography,
+            metadata: manifest.metadata.resolve()?,
         })
     }
 
@@ -482,6 +537,127 @@ pub fn pt(mm: f64) -> f64 {
 pub fn read_yaml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let source = read_text(path)?;
     serde_yaml_ng::from_str(&source).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+impl MetadataInput {
+    /// Проверяет свойства документа и нормализует дату и ключевые слова.
+    fn resolve(self) -> Result<DocumentMetadata> {
+        let author = self
+            .author
+            .map(|value| checked_metadata_text(value, "metadata.author"))
+            .transpose()?;
+        let subject = self
+            .subject
+            .map(|value| checked_metadata_text(value, "metadata.subject"))
+            .transpose()?;
+        let keywords = self
+            .keywords
+            .map(|value| {
+                let items = match value {
+                    KeywordsInput::Text(text) => vec![text],
+                    KeywordsInput::List(items) => items,
+                };
+                if items.is_empty() {
+                    return Err("metadata.keywords не может быть пустым списком".into());
+                }
+                let mut result = Vec::with_capacity(items.len());
+                for item in items {
+                    result.push(checked_metadata_text(item, "metadata.keywords")?);
+                }
+                Ok::<_, Box<dyn std::error::Error>>(result.join(", "))
+            })
+            .transpose()?;
+        let date = self
+            .date
+            .map(|value| parse_metadata_date(&value))
+            .transpose()?;
+        let language = match self.language {
+            Some(value) => {
+                let value = value.trim();
+                if value.is_empty()
+                    || value.chars().any(char::is_control)
+                    || !value
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+                {
+                    return Err(
+                        "metadata.language должен быть непустым кодом языка, например ru-RU"
+                            .into(),
+                    );
+                }
+                value.to_owned()
+            }
+            None => "ru-RU".to_owned(),
+        };
+        Ok(DocumentMetadata {
+            author,
+            keywords,
+            subject,
+            date,
+            language,
+        })
+    }
+}
+
+/// Проверяет однострочное непустое текстовое свойство документа.
+fn checked_metadata_text(value: String, name: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(format!("в {name} допустим непустой однострочный текст").into());
+    }
+    Ok(value.to_owned())
+}
+
+/// Проверяет дату по ISO 8601 и приводит её к формату W3CDTF.
+///
+/// Поддерживаются год, год с месяцем, дата и полный момент времени UTC.
+fn parse_metadata_date(value: &str) -> Result<MetadataDate> {
+    const MESSAGE: &str = "metadata.date должен быть датой ISO 8601: YYYY, YYYY-MM, YYYY-MM-DD или YYYY-MM-DDTHH:MM:SSZ";
+    let value = value.trim();
+    let number = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = value.get(range)?;
+        part.bytes()
+            .all(|ch| ch.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let is_separator = |index: usize, expected: u8| value.as_bytes().get(index) == Some(&expected);
+    let (month, day, time) = match value.len() {
+        4 => (1, 1, "00:00:00".to_owned()),
+        7 if is_separator(4, b'-') => (number(5..7).ok_or(MESSAGE)?, 1, "00:00:00".to_owned()),
+        10 if is_separator(4, b'-') && is_separator(7, b'-') => (
+            number(5..7).ok_or(MESSAGE)?,
+            number(8..10).ok_or(MESSAGE)?,
+            "00:00:00".to_owned(),
+        ),
+        20 if is_separator(4, b'-')
+            && is_separator(7, b'-')
+            && is_separator(10, b'T')
+            && is_separator(13, b':')
+            && is_separator(16, b':')
+            && is_separator(19, b'Z') =>
+        {
+            let hour = number(11..13).ok_or(MESSAGE)?;
+            let minute = number(14..16).ok_or(MESSAGE)?;
+            let second = number(17..19).ok_or(MESSAGE)?;
+            if hour > 23 || minute > 59 || second > 59 {
+                return Err(MESSAGE.into());
+            }
+            (
+                number(5..7).ok_or(MESSAGE)?,
+                number(8..10).ok_or(MESSAGE)?,
+                value.get(11..19).ok_or(MESSAGE)?.to_owned(),
+            )
+        }
+        _ => return Err(MESSAGE.into()),
+    };
+    let year = number(0..4).ok_or(MESSAGE)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(MESSAGE.into());
+    }
+    Ok(MetadataDate(format!(
+        "{year:04}-{month:02}-{day:02}T{time}Z"
+    )))
 }
 
 /// Проверяет общий синтаксис меток, ключей источников и имён стилей.

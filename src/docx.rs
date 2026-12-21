@@ -598,13 +598,14 @@ impl Word<'_> {
             package.bytes(&format!("word/media/image{id}.png"), data)?;
         }
         package.xml("word/document.xml", &format!(r#"<w:document xmlns:w="{W}" xmlns:r="{R}" xmlns:m="{M}"><w:body>{body}</w:body></w:document>"#))?;
+        package.xml("docProps/core.xml", &core_properties(doc))?;
         let ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-        package.xml("_rels/.rels", &format!(r#"<Relationships xmlns="{ns}"><Relationship Id="Office" Type="{R}/officeDocument" Target="word/document.xml"/></Relationships>"#))?;
+        package.xml("_rels/.rels", &format!(r#"<Relationships xmlns="{ns}"><Relationship Id="Office" Type="{R}/officeDocument" Target="word/document.xml"/><Relationship Id="Core" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#))?;
         package.xml(
             "word/_rels/document.xml.rels",
             &format!(r#"<Relationships xmlns="{ns}">{relationships}</Relationships>"#),
         )?;
-        package.xml("[Content_Types].xml", &format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>{types}</Types>"#))?;
+        package.xml("[Content_Types].xml", &format!(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>{types}</Types>"#))?;
         Ok(package.0.finish()?.into_inner())
     }
 
@@ -880,6 +881,37 @@ impl Word<'_> {
     }
 }
 
+/// Формирует свойства документа для `docProps/core.xml`.
+fn core_properties(doc: &Document) -> String {
+    let metadata = &doc.project.metadata;
+    let mut out = String::from(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
+    );
+    write!(out, "<dc:title>{}</dc:title>", xml(&doc.project.title)).unwrap();
+    if let Some(author) = &metadata.author {
+        write!(out, "<dc:creator>{}</dc:creator>", xml(author)).unwrap();
+    }
+    if let Some(subject) = &metadata.subject {
+        write!(out, "<dc:subject>{}</dc:subject>", xml(subject)).unwrap();
+    }
+    if let Some(keywords) = &metadata.keywords {
+        write!(out, "<cp:keywords>{}</cp:keywords>", xml(keywords)).unwrap();
+    }
+    if !metadata.language.is_empty() {
+        write!(out, "<dc:language>{}</dc:language>", xml(&metadata.language)).unwrap();
+    }
+    if let Some(date) = &metadata.date {
+        let date = xml(date.w3c());
+        write!(
+            out,
+            r#"<dcterms:created xsi:type="dcterms:W3CDTF">{date}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">{date}</dcterms:modified>"#,
+        )
+        .unwrap();
+    }
+    out.push_str("</cp:coreProperties>");
+    out
+}
+
 /// ZIP-пакет OOXML, который строится в памяти.
 struct Package(ZipWriter<Cursor<Vec<u8>>>);
 
@@ -929,8 +961,9 @@ impl Package {
 /// навигации и обновления оглавления.
 fn styles(doc: &Document) -> String {
     let s = &doc.styles;
+    let language = doc.project.metadata.language.as_str();
     let mut out = format!(r#"<w:styles xmlns:w="{W}">"#);
-    style(&mut out, "Normal", &s.body, "", true);
+    style(&mut out, "Normal", &s.body, "", true, language);
     for level in 1..=9 {
         let outline = format!(r#"<w:keepNext/><w:outlineLvl w:val="{}"/>"#, level - 1);
         style(
@@ -939,6 +972,7 @@ fn styles(doc: &Document) -> String {
             s.heading(level),
             &outline,
             false,
+            language,
         );
         style(
             &mut out,
@@ -946,11 +980,12 @@ fn styles(doc: &Document) -> String {
             s.heading(level),
             &outline,
             false,
+            language,
         );
         let mut toc = s.body.clone();
         toc.align = Align::Left;
         toc.first_line_mm = f64::from(level - 1) * 5.0;
-        style(&mut out, &format!("TOC{level}"), &toc, "", false);
+        style(&mut out, &format!("TOC{level}"), &toc, "", false, language);
     }
     style(
         &mut out,
@@ -958,6 +993,7 @@ fn styles(doc: &Document) -> String {
         &s.structural_heading,
         "<w:keepNext/>",
         false,
+        language,
     );
     style(
         &mut out,
@@ -965,9 +1001,10 @@ fn styles(doc: &Document) -> String {
         &s.structural_heading,
         r#"<w:keepNext/><w:outlineLvl w:val="0"/>"#,
         false,
+        language,
     );
-    style(&mut out, "TableText", &s.table, "", false);
-    style(&mut out, "Caption", &s.caption, "", false);
+    style(&mut out, "TableText", &s.table, "", false, language);
+    style(&mut out, "Caption", &s.caption, "", false, language);
     let mut table_caption = s.caption.clone();
     table_caption.align = Align::Left;
     table_caption.after_pt += 4.0;
@@ -977,9 +1014,10 @@ fn styles(doc: &Document) -> String {
         &table_caption,
         "<w:keepNext/>",
         false,
+        language,
     );
-    style(&mut out, "FootnoteText", &s.footnote, "", false);
-    style(&mut out, "Bibliography", &s.bibliography, "", false);
+    style(&mut out, "FootnoteText", &s.footnote, "", false, language);
+    style(&mut out, "Bibliography", &s.bibliography, "", false, language);
     if let Some(code) = &s.code {
         let code_style = Style {
             font: code.font.clone(),
@@ -992,7 +1030,7 @@ fn styles(doc: &Document) -> String {
             italic: false,
             align: Align::Left,
         };
-        style(&mut out, "Code", &code_style, "", false);
+        style(&mut out, "Code", &code_style, "", false, language);
     }
     let figure = Style {
         align: Align::Center,
@@ -1001,7 +1039,7 @@ fn styles(doc: &Document) -> String {
         after_pt: 5.0,
         ..s.caption.clone()
     };
-    style(&mut out, "Figure", &figure, "<w:keepNext/>", false);
+    style(&mut out, "Figure", &figure, "<w:keepNext/>", false, language);
     let equation = Style {
         align: Align::Left,
         first_line_mm: 0.0,
@@ -1010,7 +1048,7 @@ fn styles(doc: &Document) -> String {
         after_pt: 6.0,
         ..s.body.clone()
     };
-    style(&mut out, "Equation", &equation, "", false);
+    style(&mut out, "Equation", &equation, "", false, language);
     let mut furniture = Style {
         align: Align::Center,
         first_line_mm: 0.0,
@@ -1022,18 +1060,32 @@ fn styles(doc: &Document) -> String {
         italic: false,
         ..s.body.clone()
     };
-    style(&mut out, "HeaderFooter", &furniture, "", false);
+    style(&mut out, "HeaderFooter", &furniture, "", false, language);
     furniture.size_pt = 1.0;
-    style(&mut out, "TocEnd", &furniture, "", false);
+    style(&mut out, "TocEnd", &furniture, "", false, language);
     for (name, settings) in &s.named {
-        style(&mut out, &format!("Named_{name}"), settings, "", false);
+        style(
+            &mut out,
+            &format!("Named_{name}"),
+            settings,
+            "",
+            false,
+            language,
+        );
     }
     out.push_str("</w:styles>");
     out
 }
 
 /// Записывает свойства стиля с переводом исходных размеров в единицы Word.
-fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) {
+fn style(
+    out: &mut String,
+    id: &str,
+    style: &Style,
+    extra: &str,
+    default: bool,
+    language: &str,
+) {
     let default = if default { r#" w:default="1""# } else { "" };
     let name = id.strip_prefix("Heading").map_or_else(
         || id.strip_prefix("Named_").unwrap_or(id).to_owned(),
@@ -1058,8 +1110,8 @@ fn style(out: &mut String, id: &str, style: &Style, extra: &str, default: bool) 
     let size = (style.size_pt * 2.0).round() as i64;
     write!(
         out,
-        r#"<w:style w:type="paragraph" w:styleId="{id}"{default}><w:name w:val="{name}"/><w:pPr>{keep}<w:spacing w:before="{}" w:after="{}" w:line="{}" w:lineRule="auto"/><w:ind w:firstLine="{}"/><w:jc w:val="{align}"/>{outline}</w:pPr><w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}" w:cs="{font}"/>{bold}{italic}<w:color w:val="000000"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="ru-RU"/></w:rPr></w:style>"#,
-        twips(style.before_pt), twips(style.after_pt), (style.line_spacing * 240.0).round() as i64, twips(pt(style.first_line_mm)),
+        r#"<w:style w:type="paragraph" w:styleId="{id}"{default}><w:name w:val="{name}"/><w:pPr>{keep}<w:spacing w:before="{}" w:after="{}" w:line="{}" w:lineRule="auto"/><w:ind w:firstLine="{}"/><w:jc w:val="{align}"/>{outline}</w:pPr><w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:eastAsia="{font}" w:cs="{font}"/>{bold}{italic}<w:color w:val="000000"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/><w:lang w:val="{}"/></w:rPr></w:style>"#,
+        twips(style.before_pt), twips(style.after_pt), (style.line_spacing * 240.0).round() as i64, twips(pt(style.first_line_mm)), xml(language),
     ).unwrap();
 }
 

@@ -26,6 +26,21 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
     let (width, height) = document.project.page.format.dimensions_mm();
     let surface = PdfSurface::for_stream(pt(width), pt(height), Vec::<u8>::new())?;
     surface.set_metadata(PdfMetadata::Title, &document.project.title)?;
+    let metadata = &document.project.metadata;
+    if let Some(author) = &metadata.author {
+        surface.set_metadata(PdfMetadata::Author, author)?;
+    }
+    if let Some(subject) = &metadata.subject {
+        surface.set_metadata(PdfMetadata::Subject, subject)?;
+    }
+    if let Some(keywords) = &metadata.keywords {
+        surface.set_metadata(PdfMetadata::Keywords, keywords)?;
+    }
+    if let Some(date) = &metadata.date {
+        let date = date.pdf();
+        surface.set_metadata(PdfMetadata::CreateDate, &date)?;
+        surface.set_metadata(PdfMetadata::ModDate, &date)?;
+    }
     let context = Context::new(&surface)?;
     let mut layout = Layout::new(document, &context);
     layout.assemble()?;
