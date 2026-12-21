@@ -1109,6 +1109,79 @@ fn stores_cached_page_numbers_in_docx_contents() {
     assert!(settings.contains(r#"<w:updateFields w:val="true"/>"#));
 }
 
+#[test]
+fn exports_nested_lists_with_separate_markers_and_indents() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-nested-lists-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Вложенные списки\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r"\begin{enumerate}
+  \item Первый уровень.
+  \begin{itemize}
+    \item[-] Вложенный маркер.
+    \item Вложенный пункт с продолжением.
+
+      Второй абзац вложенного пункта.
+      \begin{enumerate}
+        \item Третий уровень.
+      \end{enumerate}
+  \end{itemize}
+  \item Второй пункт верхнего уровня.
+\end{enumerate}
+",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let docx = docx.unwrap();
+    let body = document_xml(&docx);
+    for fragment in [
+        "Первый уровень.",
+        "Вложенный маркер.",
+        "Вложенный пункт с продолжением.",
+        "Второй абзац вложенного пункта.",
+        "Третий уровень.",
+        "Второй пункт верхнего уровня.",
+        r#"<w:ilvl w:val="1"/>"#,
+        r#"<w:ilvl w:val="2"/>"#,
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(body.contains(r#"<w:ind w:left="1134" w:hanging="567"/>"#));
+    assert!(body.contains(r#"<w:ind w:left="1701" w:hanging="567"/>"#));
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    let mut numbering = String::new();
+    archive
+        .by_name("word/numbering.xml")
+        .unwrap()
+        .read_to_string(&mut numbering)
+        .unwrap();
+    assert!(numbering.contains(r#"<w:lvlText w:val="%2."/>"#));
+    assert!(numbering.contains(r#"<w:lvlText w:val="%3."/>"#));
+    assert!(numbering.contains(r#"<w:lvlText w:val="-"/>"#));
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
