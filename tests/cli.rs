@@ -1354,6 +1354,169 @@ files:
     fs::remove_dir_all(&output).expect("удаление результатов теста");
 }
 
+#[test]
+fn substitutes_title_page_variables_and_shares_them_with_metadata() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-title-vars-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Отчёт об измерениях
+title_page: title_page.yaml
+variables:
+  author: И. И. Иванов
+  supervisor: П. П. Петров
+  group: ИТ-21
+  city: Москва
+  year: 2026
+  motto: "{{ missing }}"
+style_files: [styles.yaml]
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("styles.yaml"),
+        "base:\n  line_spacing: 1\n  first_line_mm: 0\n  align: center\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("title_page.yaml"),
+        r#"enabled: true
+blocks:
+  - style: base
+    text: |
+      {{ title }}
+      {{ author }}, группа {{ group }}
+      {{ city }}, {{ year }}
+      {{ motto }}
+  - signature:
+      style: base
+      role: Руководитель группы {{ group }}
+      name: "{{ supervisor }}"
+      date: "{{ year }} г."
+  - row:
+      columns:
+        - blocks:
+            - approval:
+                style: base
+                heading: УТВЕРЖДАЮ
+                role: Заведующий {{ city }}
+                name: "{{ supervisor }}"
+                date: "{{ year }}"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\structsection{Введение}\nТекст.\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let docx = docx.unwrap();
+    let body = document_xml(&docx);
+    for fragment in [
+        "Отчёт об измерениях",
+        "И. И. Иванов, группа ИТ-21",
+        "Москва, 2026",
+        "{{ missing }}",
+        "Руководитель группы ИТ-21",
+        "П. П. Петров",
+        "Заведующий Москва",
+        "2026 г.",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(!body.contains("{{ author }}"));
+    assert!(!body.contains("{{ supervisor }}"));
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap();
+    let mut core = String::new();
+    archive
+        .by_name("docProps/core.xml")
+        .unwrap()
+        .read_to_string(&mut core)
+        .unwrap();
+    assert!(core.contains("<dc:creator>И. И. Иванов</dc:creator>"));
+    assert!(core.contains(">2026-01-01T00:00:00Z</dcterms:created>"));
+
+    let error_cases = [
+        (
+            "enabled: true\nblocks:\n  - style: base\n    text: \"{{ missing }}\"\n",
+            "блок титульной страницы №1: поле text: неизвестная переменная \"missing\"",
+        ),
+        (
+            "enabled: true\nblocks:\n  - style: base\n    text: \"{{ bad-name }}\"\n",
+            "блок титульной страницы №1: поле text: некорректное имя переменной \"bad-name\"",
+        ),
+        (
+            "enabled: true\nblocks:\n  - style: base\n    text: \"{{ author\"\n",
+            "блок титульной страницы №1: поле text: незакрытая подстановка переменной",
+        ),
+        (
+            "enabled: true\nblocks:\n  - row:\n      columns:\n        - blocks:\n            - signature:\n                style: base\n                role: \"{{ missing }}\"\n                name: И. И. Иванов\n",
+            "блок титульной страницы №1, колонка 1, блок 1: поле role: неизвестная переменная \"missing\"",
+        ),
+    ];
+    for (title_page, expected) in error_cases {
+        fs::write(output.join("title_page.yaml"), title_page).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::write(
+        output.join("title_page.yaml"),
+        "enabled: true\nblocks:\n  - style: base\n    text: Текст\n",
+    )
+    .unwrap();
+    for (project, expected) in [
+        (
+            "title: Проверка\nvariables:\n  title: Другое\nfiles:\n  - path: text.tex\n",
+            "переменная title задаётся полем title",
+        ),
+        (
+            "title: Проверка\nvariables:\n  bad-name: значение\nfiles:\n  - path: text.tex\n",
+            "некорректное имя переменной",
+        ),
+    ] {
+        fs::write(output.join("project.yaml"), project).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
