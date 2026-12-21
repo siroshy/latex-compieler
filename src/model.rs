@@ -62,6 +62,8 @@ pub enum BlockKind {
         rows: Vec<Vec<Cell>>,
         caption: Vec<Inline>,
         target: Target,
+        widths_mm: Vec<f64>,
+        align: Vec<crate::config::Align>,
     },
     Code {
         tokens: Vec<Vec<Token>>,
@@ -69,6 +71,9 @@ pub enum BlockKind {
         target: Target,
     },
     List(List),
+    Source {
+        text: Vec<Inline>,
+    },
     Bibliography,
     PageBreak,
 }
@@ -385,7 +390,11 @@ impl Assembly {
                 rows,
                 caption,
                 label,
+                options,
             } => {
+                let (columns, _) = markup::table_cell_positions(&rows)?;
+                let (widths_mm, align) =
+                    options.resolve(columns, self.text_width_mm, styles.table.align)?;
                 self.tables += 1;
                 let target =
                     self.target(TargetKind::Table, self.tables.to_string(), Some(label))?;
@@ -393,6 +402,8 @@ impl Assembly {
                     rows,
                     caption,
                     target,
+                    widths_mm,
+                    align,
                 }
             }
             SourceBlock::Code {
@@ -415,6 +426,7 @@ impl Assembly {
                 }
             }
             SourceBlock::List(list) => BlockKind::List(list),
+            SourceBlock::Source { text } => BlockKind::Source { text },
             SourceBlock::Bibliography => BlockKind::Bibliography,
             SourceBlock::PageBreak => BlockKind::PageBreak,
         })
@@ -488,8 +500,10 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 fn load_svg(bytes: &[u8], path: &Path) -> Result<DynamicImage> {
     const MAX_SVG_PIXELS: u64 = 50_000_000;
     let source = std::str::from_utf8(bytes).map_err(|_| "SVG должен быть в кодировке UTF-8")?;
-    let mut options = resvg::usvg::Options::default();
-    options.resources_dir = path.parent().map(Path::to_path_buf);
+    let mut options = resvg::usvg::Options {
+        resources_dir: path.parent().map(Path::to_path_buf),
+        ..Default::default()
+    };
     options.fontdb_mut().load_system_fonts();
     let tree = resvg::usvg::Tree::from_str(source, &options)
         .map_err(|error| format!("не удалось разобрать SVG: {error}"))?;
@@ -530,13 +544,13 @@ impl Validation<'_> {
     /// исходника. В списке абзацы обходятся последовательно по пунктам.
     fn block(&mut self, block: &mut BlockKind) -> Result<()> {
         match block {
-            BlockKind::Paragraph { text, .. } => self.inlines(text)?,
+            BlockKind::Paragraph { text, .. } | BlockKind::Source { text } => self.inlines(text)?,
             BlockKind::List(list) => self.list(list)?,
             BlockKind::Figure { caption, .. } => self.inlines(caption)?,
             BlockKind::Table { rows, caption, .. } => {
                 self.inlines(caption)?;
                 for cell in rows.iter_mut().flatten() {
-                    self.inlines(cell)?;
+                    self.inlines(&mut cell.content)?;
                 }
             }
             BlockKind::Code { caption, .. } => self.inlines(caption)?,

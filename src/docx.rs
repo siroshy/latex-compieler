@@ -11,7 +11,7 @@ use self::lists::ListNumbering;
 use crate::Result;
 use crate::code::{Color, Token};
 use crate::config::{Align, Style, pt};
-use crate::markup::Inline;
+use crate::markup::{Cell, Inline, table_cell_positions};
 use crate::math::{Math, MatrixKind};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
@@ -137,6 +137,15 @@ impl Word<'_> {
                     self.list(&mut out, list, new_page);
                     new_page = false;
                 }
+                BlockKind::Source { text } => {
+                    let text = format!(
+                        "{}{}",
+                        run("Источник: ", ""),
+                        self.inlines(text, false, false)
+                    );
+                    paragraph(&mut out, "Source", new_page, None, &text);
+                    new_page = false;
+                }
                 BlockKind::Equation { math, targets } => {
                     let center = twips(self.page_width / 2.0);
                     let right = twips(self.page_width);
@@ -191,10 +200,12 @@ impl Word<'_> {
                     rows,
                     caption,
                     target,
+                    widths_mm,
+                    align,
                 } => {
                     let caption = self.caption("Таблица", caption, target);
                     paragraph(&mut out, "TableCaption", new_page, None, &caption);
-                    self.table(&mut out, rows);
+                    self.table(&mut out, rows, widths_mm, align)?;
                     new_page = false;
                 }
                 BlockKind::Code {
@@ -396,16 +407,27 @@ impl Word<'_> {
         Ok(())
     }
 
-    /// Выводит редактируемую таблицу с равными столбцами и повторяемым первым рядом.
+    /// Выводит редактируемую таблицу с ширинами, выравниванием и объединениями.
     ///
-    /// Для рядов задаётся запрет разбиения между страницами.
-    fn table(&mut self, out: &mut String, rows: &[Vec<Vec<Inline>>]) {
-        let columns = rows[0].len();
-        let width = twips(self.page_width);
-        let cell_width = width / columns as i64;
+    /// Объединение по горизонтали записывается `gridSpan`, по вертикали —
+    /// `vMerge` с продолжением в следующих строках. Для всех рядов задаётся
+    /// запрет разбиения между страницами, а первый ряд помечается как заголовок.
+    fn table(
+        &mut self,
+        out: &mut String,
+        rows: &[Vec<Cell>],
+        widths_mm: &[f64],
+        align: &[Align],
+    ) -> Result<()> {
+        let (columns, positions) = table_cell_positions(rows)?;
+        let grid_widths = widths_mm
+            .iter()
+            .map(|width| mm_twips(*width))
+            .collect::<Vec<_>>();
+        let total_width: i64 = grid_widths.iter().sum();
         write!(
             out,
-            r#"<w:tbl><w:tblPr><w:tblW w:w="{width}" w:type="dxa"/><w:tblBorders>"#
+            r#"<w:tbl><w:tblPr><w:tblW w:w="{total_width}" w:type="dxa"/><w:tblBorders>"#
         )
         .unwrap();
         for edge in ["top", "left", "bottom", "right", "insideH", "insideV"] {
@@ -420,29 +442,77 @@ impl Word<'_> {
             write!(out, r#"<w:{edge} w:w="80" w:type="dxa"/>"#).unwrap();
         }
         out.push_str("</w:tblCellMar></w:tblPr><w:tblGrid>");
-        for _ in 0..columns {
-            write!(out, r#"<w:gridCol w:w="{cell_width}"/>"#).unwrap();
+        for width in &grid_widths {
+            write!(out, r#"<w:gridCol w:w="{width}"/>"#).unwrap();
         }
         out.push_str("</w:tblGrid>");
-        for (index, row) in rows.iter().enumerate() {
+        let mut origins = BTreeMap::new();
+        let mut continuations = BTreeMap::new();
+        for (row_index, row) in rows.iter().enumerate() {
+            for (cell, start_column) in row.iter().zip(&positions[row_index]) {
+                let Some(start_column) = *start_column else {
+                    continue;
+                };
+                origins.insert((row_index, start_column), cell);
+                for offset in 1..cell.rowspan {
+                    continuations.insert((row_index + offset, start_column), cell.colspan);
+                }
+            }
+        }
+        for row_index in 0..rows.len() {
             out.push_str("<w:tr><w:trPr><w:cantSplit/>");
-            if index == 0 {
+            if row_index == 0 {
                 out.push_str("<w:tblHeader/>");
             }
             out.push_str("</w:trPr>");
-            for cell in row {
-                write!(
-                    out,
-                    r#"<w:tc><w:tcPr><w:tcW w:w="{cell_width}" w:type="dxa"/></w:tcPr>"#
-                )
-                .unwrap();
-                let content = self.inlines(cell, false, false);
-                paragraph(out, "TableText", false, None, &content);
-                out.push_str("</w:tc>");
+            let mut column = 0usize;
+            while column < columns {
+                if let Some(cell) = origins.get(&(row_index, column)) {
+                    let span_width: i64 = grid_widths[column..column + cell.colspan]
+                        .iter()
+                        .sum();
+                    out.push_str("<w:tc><w:tcPr>");
+                    write!(
+                        out,
+                        r#"<w:tcW w:w="{span_width}" w:type="dxa"/>"#
+                    )
+                    .unwrap();
+                    if cell.colspan > 1 {
+                        write!(out, r#"<w:gridSpan w:val="{}"/>"#, cell.colspan).unwrap();
+                    }
+                    if cell.rowspan > 1 {
+                        out.push_str(r#"<w:vMerge w:val="restart"/>"#);
+                    }
+                    out.push_str("</w:tcPr>");
+                    let content = self.inlines(&cell.content, false, false);
+                    let jc = word_align(align.get(column).copied().unwrap_or(Align::Left));
+                    table_paragraph(out, jc, &content);
+                    out.push_str("</w:tc>");
+                    column += cell.colspan;
+                } else if let Some(&colspan) = continuations.get(&(row_index, column)) {
+                    let span_width: i64 =
+                        grid_widths[column..column + colspan].iter().sum();
+                    out.push_str("<w:tc><w:tcPr>");
+                    write!(
+                        out,
+                        r#"<w:tcW w:w="{span_width}" w:type="dxa"/>"#
+                    )
+                    .unwrap();
+                    if colspan > 1 {
+                        write!(out, r#"<w:gridSpan w:val="{colspan}"/>"#).unwrap();
+                    }
+                    out.push_str("<w:vMerge/></w:tcPr>");
+                    table_paragraph(out, "left", "");
+                    out.push_str("</w:tc>");
+                    column += colspan;
+                } else {
+                    return Err("не заполнена сетка таблицы".into());
+                }
             }
             out.push_str("</w:tr>");
         }
         out.push_str("</w:tbl>");
+        Ok(())
     }
 
     /// Собирает подпись из поля номера, его закладки и текста подписи.
@@ -1021,6 +1091,7 @@ fn styles(doc: &Document) -> String {
     );
     style(&mut out, "TableText", &s.table, "", false, language);
     style(&mut out, "Caption", &s.caption, "", false, language);
+    style(&mut out, "Source", &s.source, "", false, language);
     let mut table_caption = s.caption.clone();
     table_caption.align = Align::Left;
     table_caption.after_pt += 4.0;
@@ -1413,6 +1484,25 @@ fn token_format(color: Color, bold: bool, italic: bool) -> String {
         formatting.push_str("<w:i/>");
     }
     formatting
+}
+
+/// Записывает абзац ячейки таблицы с заданным выравниванием столбца.
+fn table_paragraph(out: &mut String, align: &str, content: &str) {
+    write!(
+        out,
+        r#"<w:p><w:pPr><w:pStyle w:val="TableText"/><w:jc w:val="{align}"/></w:pPr>{content}</w:p>"#
+    )
+    .unwrap();
+}
+
+/// Переводит выравнивание модели в значение `w:jc` для Word.
+fn word_align(align: Align) -> &'static str {
+    match align {
+        Align::Left => "left",
+        Align::Center => "center",
+        Align::Right => "right",
+        Align::Justify => "both",
+    }
 }
 
 /// Записывает абзац кода в ячейку таблицы без дополнительных интервалов.

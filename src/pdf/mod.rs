@@ -11,6 +11,7 @@ mod text;
 use crate::Result;
 use crate::code::Token;
 use crate::config::{Align, Style, pt};
+use crate::markup::{Cell, Inline, table_cell_positions};
 use crate::math::{Math, MatrixKind};
 use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
 use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
@@ -123,6 +124,15 @@ struct CodeLine {
     number: Option<Paragraph>,
     content: Paragraph,
     height: f64,
+}
+
+/// Измеренная ячейка таблицы с координатами объединения.
+struct PreparedTableCell {
+    row: usize,
+    col: usize,
+    colspan: usize,
+    rowspan: usize,
+    paragraph: Paragraph,
 }
 
 impl Page {
@@ -537,6 +547,13 @@ impl<'a> Layout<'a> {
                 self.paragraph(paragraph, None, 0.0)?;
             }
             BlockKind::Bibliography => self.bibliography_entries()?,
+            BlockKind::Source { text } => {
+                let style = &doc.styles.source;
+                let mut content = Text::plain("Источник: ");
+                self.text.inline(&mut content, text, style, self.width);
+                let paragraph = self.text.layout(content, style, self.width)?;
+                self.paragraph(paragraph, None, 0.0)?;
+            }
             BlockKind::List(list) => self.list(list)?,
             BlockKind::Equation { math, targets } => {
                 self.equation(math, targets)?;
@@ -572,8 +589,10 @@ impl<'a> Layout<'a> {
                 rows,
                 caption,
                 target,
+                widths_mm,
+                align,
             } => {
-                self.table(rows, caption, target)?;
+                self.table(rows, caption, target, widths_mm, align)?;
             }
             BlockKind::Code {
                 tokens,
@@ -916,73 +935,132 @@ impl<'a> Layout<'a> {
         self.text.layout(text, &style, self.width)
     }
 
-    /// Измеряет ячейки равной ширины и размещает целые ряды на страницах.
+    /// Измеряет ячейки с заданными ширинами и объединениями и размещает строки.
     ///
-    /// Высоту ряда определяет самая высокая ячейка с учётом внутренних полей.
-    /// Первый ряд повторяется после переноса. При первом размещении резервируется
-    /// место для подписи, первого ряда и первого ряда данных при его наличии.
+    /// Высота строки определяется самыми высокими ячейками, а объединённая по
+    /// вертикали ячейка добавляет недостающую высоту последней строке группы.
+    /// Строки, связанные вертикальным объединением, переносятся целиком, а
+    /// заголовок повторяется на новой странице перед следующими строками.
     fn table(
         &mut self,
-        rows: &[Vec<crate::markup::Cell>],
-        caption: &[crate::markup::Inline],
+        rows: &[Vec<Cell>],
+        caption: &[Inline],
         target: &Target,
+        widths_mm: &[f64],
+        align: &[Align],
     ) -> Result<()> {
         let caption = self.caption("Таблица", caption, target, Align::Left)?;
-        let cell_width = self.width / rows[0].len() as f64;
+        let (_, positions) = table_cell_positions(rows)?;
         let padding = 4.0;
-        let text_width = cell_width - 2.0 * padding;
-        if text_width < 1.0 {
-            return Err("слишком много столбцов для ширины страницы".into());
+        let total_mm: f64 = widths_mm.iter().sum();
+        if total_mm <= 0.0 || column_count(&positions, rows) == 0 {
+            return Err("некорректные ширины столбцов таблицы".into());
         }
-        let mut style = self.text.document.styles.table.clone();
-        if pt(style.first_line_mm) >= text_width {
-            style.first_line_mm = 0.0;
-        }
+        let column_widths = widths_mm
+            .iter()
+            .map(|width| self.width * width / total_mm)
+            .collect::<Vec<_>>();
+        let table_style = self.text.document.styles.table.clone();
         let mut prepared = Vec::new();
-        for row in rows {
-            let mut cells = Vec::new();
-            for cell in row {
+        for (row_index, row) in rows.iter().enumerate() {
+            for (cell, start_column) in row.iter().zip(&positions[row_index]) {
+                let Some(start_column) = *start_column else {
+                    continue;
+                };
+                let span_width: f64 = column_widths
+                    [start_column..start_column + cell.colspan]
+                    .iter()
+                    .sum();
+                let text_width = span_width - 2.0 * padding;
+                if text_width < 1.0 {
+                    return Err("слишком много столбцов для ширины страницы".into());
+                }
+                let mut style = table_style.clone();
+                if pt(style.first_line_mm) >= text_width {
+                    style.first_line_mm = 0.0;
+                }
+                style.align = align.get(start_column).copied().unwrap_or(Align::Left);
                 let mut content = Text::default();
-                self.text.inline(&mut content, cell, &style, text_width);
-                cells.push(self.text.layout(content, &style, text_width)?);
+                self.text
+                    .inline(&mut content, &cell.content, &style, text_width);
+                let paragraph = self.text.layout(content, &style, text_width)?;
+                prepared.push(PreparedTableCell {
+                    row: row_index,
+                    col: start_column,
+                    colspan: cell.colspan,
+                    rowspan: cell.rowspan,
+                    paragraph,
+                });
             }
-            let height = cells.iter().map(Paragraph::height).fold(0.0, f64::max) + padding * 2.0;
-            prepared.push((cells, height));
         }
-        let (header, header_height) = &prepared[0];
-        let first = *header_height + prepared.get(1).map_or(0.0, |row| row.1);
+        let mut row_heights = vec![0.0_f64; rows.len()];
+        for cell in &prepared {
+            if cell.rowspan == 1 {
+                row_heights[cell.row] = row_heights[cell.row]
+                    .max(cell.paragraph.height() + 2.0 * padding);
+            }
+        }
+        for cell in &prepared {
+            if cell.rowspan > 1 {
+                let end = (cell.row + cell.rowspan).min(rows.len());
+                let current: f64 = row_heights[cell.row..end].iter().sum();
+                let needed = cell.paragraph.height() + 2.0 * padding;
+                if current < needed {
+                    row_heights[end - 1] += needed - current;
+                }
+            }
+        }
+        let groups = table_row_groups(rows);
+        let header_height = row_heights[0];
+        let first_group_height: f64 = row_heights[0..groups[0].1].iter().sum();
+        let first = (header_height + row_heights.get(1).copied().unwrap_or(0.0))
+            .max(first_group_height);
+        let page_height = self.bottom - self.top;
+        if caption.height() + first + padding > page_height + 0.001 {
+            return Err("строка заголовка таблицы не помещается на страницу".into());
+        }
         self.ensure(caption.height() + first + padding, 0.0)?;
         self.destination(target.bookmark());
         self.paragraph(caption, None, 0.0)?;
         self.page_mut().y += padding;
-        self.table_row(header, *header_height, cell_width, padding);
-        for (row, height) in &prepared[1..] {
-            if self.available() < *height {
+        let left = self.left;
+        for (index, &(start_row, end_row)) in groups.iter().enumerate() {
+            let group_height: f64 = row_heights[start_row..end_row].iter().sum();
+            if index > 0 && self.available() + 0.001 < group_height {
                 self.new_page();
-                self.ensure(header_height + height, 0.0)?;
-                self.table_row(header, *header_height, cell_width, padding);
+                if header_height + group_height > page_height + 0.001 {
+                    return Err("строка таблицы не помещается на страницу".into());
+                }
+                let header_top = self.page().y;
+                draw_table_cells(
+                    self.page_mut(),
+                    left,
+                    header_top,
+                    0,
+                    1,
+                    &prepared,
+                    &row_heights,
+                    &column_widths,
+                    padding,
+                );
+                self.page_mut().y += header_height;
             }
-            self.table_row(row, *height, cell_width, padding);
+            let group_top = self.page().y;
+            draw_table_cells(
+                self.page_mut(),
+                left,
+                group_top,
+                start_row,
+                end_row,
+                &prepared,
+                &row_heights,
+                &column_widths,
+                padding,
+            );
+            self.page_mut().y += group_height;
         }
         self.page_mut().y += 4.0;
         Ok(())
-    }
-
-    /// Размещает границы и текст одного ряда, затем продвигает курсор целиком.
-    fn table_row(&mut self, cells: &[Paragraph], height: f64, cell_width: f64, padding: f64) {
-        let row_top = self.page().y;
-        for (index, cell) in cells.iter().enumerate() {
-            let x = self.left + index as f64 * cell_width;
-            let mut y = row_top + padding + cell.before;
-            let page = self.page_mut();
-            page.objects
-                .push(Draw::Border(x, row_top, cell_width, height));
-            for line in &cell.lines {
-                page.objects.push(Draw::Line(line.clone(), x + padding, y));
-                y += line.height;
-            }
-        }
-        self.page_mut().y += height;
     }
 
     /// Размещает обычный абзац без отдельного маркера и отступа блока.
@@ -1302,6 +1380,72 @@ impl<'a> Layout<'a> {
             y += line.height;
         }
         Ok(())
+    }
+}
+
+/// Вычисляет число логических столбцов таблицы по позициям ячеек.
+fn column_count(positions: &[Vec<Option<usize>>], rows: &[Vec<Cell>]) -> usize {
+    let mut columns = 0usize;
+    for (row_index, starts) in positions.iter().enumerate() {
+        for (cell, start) in rows[row_index].iter().zip(starts) {
+            if let Some(start) = *start {
+                columns = columns.max(start + cell.colspan);
+            }
+        }
+    }
+    columns
+}
+
+/// Группирует строки, связанные вертикальными объединениями ячеек.
+///
+/// Граница страницы допустима только между группами, поэтому объединённая
+/// ячейка никогда не разрывается между страницами.
+fn table_row_groups(rows: &[Vec<Cell>]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    while start < rows.len() {
+        let mut end = start + 1;
+        let mut row = start;
+        while row < end {
+            for cell in &rows[row] {
+                end = end.max((row + cell.rowspan).min(rows.len()));
+            }
+            row += 1;
+        }
+        groups.push((start, end));
+        start = end;
+    }
+    groups
+}
+
+/// Рисует границы и текст ячеек, начинающихся в заданном диапазоне строк.
+#[allow(clippy::too_many_arguments)]
+fn draw_table_cells(
+    page: &mut Page,
+    left: f64,
+    top: f64,
+    start_row: usize,
+    end_row: usize,
+    cells: &[PreparedTableCell],
+    row_heights: &[f64],
+    column_widths: &[f64],
+    padding: f64,
+) {
+    for cell in cells {
+        if cell.row < start_row || cell.row >= end_row {
+            continue;
+        }
+        let x = left + column_widths[..cell.col].iter().sum::<f64>();
+        let width: f64 = column_widths[cell.col..cell.col + cell.colspan].iter().sum();
+        let y = top + row_heights[start_row..cell.row].iter().sum::<f64>();
+        let height: f64 = row_heights[cell.row..cell.row + cell.rowspan].iter().sum();
+        page.objects.push(Draw::Border(x, y, width, height));
+        let mut line_y = y + padding + cell.paragraph.before;
+        for line in &cell.paragraph.lines {
+            page.objects
+                .push(Draw::Line(line.clone(), x + padding, line_y));
+            line_y += line.height;
+        }
     }
 }
 

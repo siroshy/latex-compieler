@@ -14,9 +14,10 @@ use definitions::SourceLine;
 pub use lists::{BULLET, List, ListEntry, ListKind};
 
 use crate::Result;
-use crate::config::valid_key;
+use crate::config::{Align, valid_key};
 use crate::math::{self, Math};
 use crate::typography::{self, PROTECTED, Typography};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Узел внутри абзаца, подписи, ячейки или текста сноски.
@@ -35,8 +36,104 @@ pub enum Inline {
     Footnote(Vec<Inline>, usize),
 }
 
-/// Содержимое одной ячейки таблицы.
-pub type Cell = Vec<Inline>;
+/// Ячейка таблицы с содержимым и объединением по горизонтали и вертикали.
+pub struct Cell {
+    pub content: Vec<Inline>,
+    pub colspan: usize,
+    pub rowspan: usize,
+}
+
+/// Заданная ширина столбца таблицы до распределения по ширине текста.
+pub enum ColumnWidth {
+    FixedMm(f64),
+    Weight(f64),
+}
+
+/// Параметры оформления таблицы из необязательного аргумента в квадратных скобках.
+#[derive(Default)]
+pub struct TableOptions {
+    pub widths: Option<Vec<ColumnWidth>>,
+    pub align: Option<Vec<Align>>,
+}
+
+impl TableOptions {
+    /// Разрешает ширины и выравнивание столбцов для готовой таблицы.
+    ///
+    /// Фиксированные ширины в миллиметрах вычитаются из ширины текста,
+    /// оставшееся место делится пропорционально весам. Если заданы только
+    /// фиксированные ширины, разница добавляется последнему столбцу, чтобы
+    /// таблица занимала всю доступную ширину.
+    pub fn resolve(
+        &self,
+        columns: usize,
+        text_width_mm: f64,
+        default_align: Align,
+    ) -> Result<(Vec<f64>, Vec<Align>)> {
+        let widths = match &self.widths {
+            None => vec![text_width_mm / columns as f64; columns],
+            Some(items) => {
+                if items.len() != columns {
+                    return Err(format!(
+                        "число ширин столбцов ({}) не совпадает с числом столбцов таблицы ({columns})",
+                        items.len()
+                    )
+                    .into());
+                }
+                let mut fixed_total = 0.0;
+                let mut weight_total = 0.0;
+                for item in items {
+                    match item {
+                        ColumnWidth::FixedMm(width) => fixed_total += width,
+                        ColumnWidth::Weight(weight) => weight_total += weight,
+                    }
+                }
+                if fixed_total > text_width_mm + 0.001 {
+                    return Err(
+                        "сумма фиксированных ширин столбцов больше ширины области текста".into(),
+                    );
+                }
+                let remaining = text_width_mm - fixed_total;
+                let mut result = Vec::with_capacity(columns);
+                for item in items {
+                    result.push(match item {
+                        ColumnWidth::FixedMm(width) => *width,
+                        ColumnWidth::Weight(weight) if weight_total > 0.0 => {
+                            remaining * weight / weight_total
+                        }
+                        ColumnWidth::Weight(_) => 0.0,
+                    });
+                }
+                if weight_total == 0.0
+                    && let Some(last) = result.last_mut()
+                {
+                    *last += remaining;
+                }
+                result
+            }
+        };
+        let align = match &self.align {
+            None => {
+                let align = if default_align == Align::Justify {
+                    Align::Left
+                } else {
+                    default_align
+                };
+                vec![align; columns]
+            }
+            Some(items) => {
+                if items.len() != columns {
+                    return Err(format!(
+                        "число выравниваний столбцов ({}) не совпадает с числом столбцов таблицы ({columns})",
+                        items.len()
+                    )
+                    .into());
+                }
+                items.clone()
+            }
+        };
+        Ok((widths, align))
+    }
+}
 
 /// Разобранный блок и номер первой строки исходника, начиная с единицы.
 pub struct Located {
@@ -71,6 +168,7 @@ pub enum SourceBlock {
         rows: Vec<Vec<Cell>>,
         caption: Vec<Inline>,
         label: String,
+        options: TableOptions,
     },
     Code {
         language: String,
@@ -79,6 +177,9 @@ pub enum SourceBlock {
         label: String,
     },
     List(List),
+    Source {
+        text: Vec<Inline>,
+    },
     Bibliography,
     PageBreak,
 }
@@ -219,9 +320,9 @@ impl Parser<'_> {
                 if path.as_os_str().is_empty() {
                     return Err("у рисунка отсутствует путь к файлу".into());
                 }
-                let mut caption = parse_inline(group(&mut tail)?, false, 0)?;
-                self.transform_inlines(&mut caption);
-                let label = key(group(&mut tail)?)?.to_owned();
+                let (caption, caption_label) = self.caption(group(&mut tail)?)?;
+                let raw_label = optional_group(&mut tail)?;
+                let label = resolve_label(caption_label, raw_label, "рисунка")?;
                 let raw_options = optional_bracket(&mut tail)?;
                 require_empty(tail)?;
                 let options = parse_figure_options(raw_options)?;
@@ -231,6 +332,17 @@ impl Parser<'_> {
                     label,
                     options,
                 }
+            }
+            Some("source") => {
+                let mut tail = text;
+                control(&mut tail)?;
+                let mut content = parse_inline(group(&mut tail)?, false, 0)?;
+                self.transform_inlines(&mut content);
+                if content.is_empty() {
+                    return Err("у источника отсутствует текст".into());
+                }
+                require_empty(tail)?;
+                SourceBlock::Source { text: content }
             }
             Some("begin") => {
                 let mut tail = text;
@@ -330,9 +442,9 @@ impl Parser<'_> {
         if language.chars().any(char::is_control) {
             return Err("язык блока кода содержит управляющие символы".into());
         }
-        let mut caption = parse_inline(group(&mut tail)?, false, 0)?;
-        self.transform_inlines(&mut caption);
-        let label = key(group(&mut tail)?)?.to_owned();
+        let (caption, caption_label) = self.caption(group(&mut tail)?)?;
+        let raw_label = optional_group(&mut tail)?;
+        let label = resolve_label(caption_label, raw_label, "блока кода")?;
         require_empty(tail)?;
         let mut code_lines = Vec::new();
         for line in &self.lines[self.current..] {
@@ -403,11 +515,14 @@ impl Parser<'_> {
     /// Первая непустая строка задаёт число ячеек. Пустые строки пропускаются,
     /// а конечная команда переноса ряда снимается до разбора ячеек.
     fn table(&mut self, mut tail: &str) -> Result<SourceBlock> {
-        let mut caption = parse_inline(group(&mut tail)?, false, 0)?;
-        self.transform_inlines(&mut caption);
-        let label = key(group(&mut tail)?)?.to_owned();
+        let (caption, caption_label) = self.caption(group(&mut tail)?)?;
+        let raw_label = optional_group(&mut tail)?;
+        let label = resolve_label(caption_label, raw_label, "таблицы")?;
+        let raw_options = optional_bracket(&mut tail)?;
         require_empty(tail)?;
+        let options = parse_table_options(raw_options)?;
         let mut rows: Vec<Vec<Cell>> = Vec::new();
+        let mut row_lines = Vec::new();
         for line in &self.lines[self.current..] {
             self.current += 1;
             let row = line.text.trim();
@@ -415,10 +530,14 @@ impl Parser<'_> {
                 if rows.is_empty() {
                     return Err("у таблицы нет строк".into());
                 }
+                validate_table_grid(&rows).map_err(|error| {
+                    format!("строка {}: {error}", row_lines.last().copied().unwrap_or(line.number))
+                })?;
                 return Ok(SourceBlock::Table {
                     rows,
                     caption,
                     label,
+                    options,
                 });
             }
             if row.is_empty() {
@@ -427,22 +546,32 @@ impl Parser<'_> {
             let row = row.strip_suffix(r"\\").unwrap_or(row);
             let cells = split_cells(row)
                 .into_iter()
-                .map(|cell| {
-                    let mut nodes = parse_inline(cell.trim(), false, 0)?;
-                    self.transform_inlines(&mut nodes);
-                    Ok(nodes)
-                })
+                .map(|cell| self.parse_table_cell(cell.trim()))
                 .collect::<Result<Vec<_>>>()?;
-            if rows.first().is_some_and(|first| first.len() != cells.len()) {
-                return Err(format!(
-                    "строка {}: в строках таблицы разное число ячеек",
-                    line.number
-                )
-                .into());
-            }
             rows.push(cells);
+            row_lines.push(line.number);
         }
         Err("не закрыто окружение table".into())
+    }
+
+    /// Разбирает подпись с возможной меткой `\label{...}` внутри текста.
+    fn caption(&self, raw: &str) -> Result<(Vec<Inline>, Option<String>)> {
+        let (cleaned, label) = split_caption_label(raw)?;
+        let mut nodes = parse_inline(&cleaned, false, 0)?;
+        self.transform_inlines(&mut nodes);
+        Ok((nodes, label))
+    }
+
+    /// Разбирает ячейку таблицы с необязательными объединениями.
+    fn parse_table_cell(&self, raw: &str) -> Result<Cell> {
+        let (colspan, rowspan, content) = cell_span_spec(raw)?;
+        let mut nodes = parse_inline(content.trim(), false, 0)?;
+        self.transform_inlines(&mut nodes);
+        Ok(Cell {
+            content: nodes,
+            colspan,
+            rowspan,
+        })
     }
 }
 
@@ -459,6 +588,251 @@ fn parse_equation(expression: &str) -> Result<SourceBlock> {
         math: math::parse(&math)?,
         labels: vec![label],
     })
+}
+
+/// Удаляет `\label{...}` из подписи и возвращает метку.
+fn split_caption_label(raw: &str) -> Result<(String, Option<String>)> {
+    let mut cleaned = String::new();
+    let mut rest = raw;
+    let mut label = None;
+    while let Some(position) = rest.find("\\label") {
+        let after_word = &rest[position + "\\label".len()..];
+        if after_word
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+        {
+            cleaned.push_str(&rest[..position + "\\label".len()]);
+            rest = after_word;
+            continue;
+        }
+        cleaned.push_str(&rest[..position]);
+        let mut tail = after_word;
+        let value = key(group(&mut tail).map_err(|error| format!("после \\label: {error}"))?)?;
+        if label.replace(value.to_owned()).is_some() {
+            return Err("в подписи допускается только одна метка".into());
+        }
+        rest = tail;
+    }
+    cleaned.push_str(rest);
+    Ok((cleaned, label))
+}
+
+/// Объединяет метку из подписи и отдельного аргумента, проверяя требования.
+fn resolve_label(
+    caption_label: Option<String>,
+    argument: Option<&str>,
+    kind: &str,
+) -> Result<String> {
+    let argument = argument.map(str::trim).filter(|value| !value.is_empty());
+    match (caption_label, argument) {
+        (Some(_), Some(_)) => {
+            Err(format!("у {kind} метка указана и в подписи, и отдельным аргументом").into())
+        }
+        (Some(label), None) => Ok(label),
+        (None, Some(label)) => Ok(key(label)?.to_owned()),
+        (None, None) => Err(format!("у {kind} отсутствует обязательная метка").into()),
+    }
+}
+
+/// Разбирает параметры объединения ячейки `\multicolumn` и `\multirow`.
+fn cell_span_spec(input: &str) -> Result<(usize, usize, &str)> {
+    let mut input = input.trim();
+    let mut colspan = 1;
+    let mut rowspan = 1;
+    loop {
+        if !input.starts_with('\\') {
+            break;
+        }
+        let mut cursor = input;
+        let name = control(&mut cursor)?;
+        let target = match name {
+            "multicolumn" => Some(&mut colspan),
+            "multirow" => Some(&mut rowspan),
+            _ => None,
+        };
+        let Some(target) = target else {
+            break;
+        };
+        if *target != 1 {
+            return Err(format!("команда \\{name} указана в ячейке повторно").into());
+        }
+        let span = group(&mut cursor)?.trim();
+        let span = span
+            .parse::<usize>()
+            .map_err(|_| format!("некорректное число объединяемых ячеек {span:?}"))?;
+        if span == 0 {
+            return Err("число объединяемых ячеек должно быть положительным".into());
+        }
+        let first = group(&mut cursor)?;
+        // Поддерживаются и краткая запись `{содержимое}`, и форма LaTeX с
+        // дополнительным аргументом выравнивания/ширины перед содержимым.
+        let content = if cursor.trim_start().starts_with('{') {
+            group(&mut cursor)?
+        } else {
+            first
+        };
+        require_empty(cursor)?;
+        *target = span;
+        input = content.trim();
+    }
+    Ok((colspan, rowspan, input))
+}
+
+/// Проверяет правильность сетки таблицы с учётом объединённых ячеек.
+///
+/// Возвращает общее число столбцов и для каждой строки начальный столбец
+/// каждой исходной ячейки. Пустая ячейка на месте вертикального объединения
+/// считается заполнителем и получает `None`: она допустима в записи LaTeX,
+/// но отдельной ячейкой таблицы не является.
+pub fn table_cell_positions(
+    rows: &[Vec<Cell>],
+) -> Result<(usize, Vec<Vec<Option<usize>>>)> {
+    let mut occupied = BTreeSet::new();
+    let mut positions = Vec::with_capacity(rows.len());
+    let mut columns = 0usize;
+    for (row_index, row) in rows.iter().enumerate() {
+        let mut starts = vec![None; row.len()];
+        let mut cell_index = 0usize;
+        let mut column = 0usize;
+        loop {
+            while occupied.contains(&(row_index, column)) {
+                if row.get(cell_index).is_some_and(is_table_placeholder) {
+                    cell_index += 1;
+                }
+                column += 1;
+            }
+            let Some(cell) = row.get(cell_index) else {
+                break;
+            };
+            let end_column = column + cell.colspan;
+            let end_row = row_index + cell.rowspan;
+            if end_row > rows.len() {
+                return Err("объединённая ячейка выходит за пределы таблицы".into());
+            }
+            for rr in row_index..end_row {
+                for cc in column..end_column {
+                    if occupied.contains(&(rr, cc)) {
+                        return Err("объединённые ячейки пересекаются".into());
+                    }
+                }
+            }
+            for rr in row_index..end_row {
+                for cc in column..end_column {
+                    occupied.insert((rr, cc));
+                }
+            }
+            starts[cell_index] = Some(column);
+            cell_index += 1;
+            columns = columns.max(end_column);
+            column = end_column;
+        }
+        positions.push(starts);
+    }
+    for row in 0..rows.len() {
+        for column in 0..columns {
+            if !occupied.contains(&(row, column)) {
+                return Err("ячейки не заполняют все столбцы таблицы".into());
+            }
+        }
+    }
+    Ok((columns, positions))
+}
+
+/// Проверяет, является ли ячейка пустым заполнителем места объединения.
+fn is_table_placeholder(cell: &Cell) -> bool {
+    cell.content.is_empty() && cell.colspan == 1 && cell.rowspan == 1
+}
+
+/// Проверяет корректность сетки таблицы и возвращает число столбцов.
+fn validate_table_grid(rows: &[Vec<Cell>]) -> Result<usize> {
+    table_cell_positions(rows).map(|(columns, _)| columns)
+}
+
+/// Разбирает параметры таблицы `widths=...` и `align=...`.
+fn parse_table_options(raw: Option<&str>) -> Result<TableOptions> {
+    let Some(raw) = raw else {
+        return Ok(TableOptions::default());
+    };
+    if raw.trim().is_empty() {
+        return Err("пустые параметры таблицы".into());
+    }
+    let mut options = TableOptions::default();
+    for item in raw.split(';') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (name, value) = item
+            .split_once('=')
+            .ok_or_else(|| format!("параметр таблицы {item:?} должен иметь вид имя=значение"))?;
+        match name.trim() {
+            "widths" => {
+                if options.widths.is_some() {
+                    return Err("параметр таблицы widths указан повторно".into());
+                }
+                let mut widths = Vec::new();
+                for part in value.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        return Err("пустая ширина столбца таблицы".into());
+                    }
+                    if part.eq_ignore_ascii_case("auto") {
+                        widths.push(ColumnWidth::Weight(1.0));
+                    } else if ["mm", "cm", "pt", "in"]
+                        .iter()
+                        .any(|suffix| part.to_ascii_lowercase().ends_with(suffix))
+                    {
+                        let width = parse_length_mm(part, "столбца")?;
+                        widths.push(ColumnWidth::FixedMm(width));
+                    } else {
+                        let weight = part
+                            .parse::<f64>()
+                            .map_err(|_| format!("некорректная ширина столбца {part:?}"))?;
+                        if !weight.is_finite() || weight <= 0.0 {
+                            return Err(
+                                "вес ширины столбца должен быть положительным конечным числом"
+                                    .into(),
+                            );
+                        }
+                        widths.push(ColumnWidth::Weight(weight));
+                    }
+                }
+                options.widths = Some(widths);
+            }
+            "align" => {
+                if options.align.is_some() {
+                    return Err("параметр таблицы align указан повторно".into());
+                }
+                let mut align = Vec::new();
+                for part in value.split(',') {
+                    align.push(match part.trim() {
+                        "left" => Align::Left,
+                        "center" => Align::Center,
+                        "right" => Align::Right,
+                        other => {
+                            return Err(format!(
+                                "выравнивание столбца таблицы {other:?} должно быть left, center или right"
+                            )
+                            .into());
+                        }
+                    });
+                }
+                options.align = Some(align);
+            }
+            other => return Err(format!("неизвестный параметр таблицы {other:?}").into()),
+        }
+    }
+    Ok(options)
+}
+
+/// Считывает необязательный аргумент в фигурных скобках из остатка строки.
+fn optional_group<'a>(input: &mut &'a str) -> Result<Option<&'a str>> {
+    if input.trim_start().starts_with('{') {
+        group(input).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Считывает необязательный аргумент в квадратных скобках из остатка строки.
@@ -620,6 +994,7 @@ fn is_block_command(name: &str) -> bool {
             | "newpage"
             | "printbibliography"
             | "figure"
+            | "source"
             | "style"
     )
 }

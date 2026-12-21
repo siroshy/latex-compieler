@@ -328,6 +328,7 @@ pub struct Styles {
     structural_heading: StylePatch,
     table: StylePatch,
     caption: StylePatch,
+    source: StylePatch,
     footnote: StylePatch,
     bibliography: StylePatch,
 }
@@ -382,6 +383,7 @@ pub struct ResolvedStyles {
     pub structural_heading: Style,
     pub table: Style,
     pub caption: Style,
+    pub source: Style,
     pub footnote: Style,
     pub bibliography: Style,
     pub code: Option<CodeStyle>,
@@ -545,10 +547,17 @@ impl Project {
             align: Align::Center,
             ..compact_style.clone()
         };
+        let mut source = Style {
+            align: Align::Left,
+            before_pt: 2.0,
+            after_pt: 8.0,
+            ..caption.clone()
+        };
         let mut footnote = compact_style;
         let mut bibliography = body.clone();
         self.styles.table.apply(&mut table);
         self.styles.caption.apply(&mut caption);
+        self.styles.source.apply(&mut source);
         self.styles.footnote.apply(&mut footnote);
         self.styles.bibliography.apply(&mut bibliography);
 
@@ -578,6 +587,7 @@ impl Project {
             ("structural_heading", &heading),
             ("table", &table),
             ("caption", &caption),
+            ("source", &source),
             ("footnote", &footnote),
             ("bibliography", &bibliography),
         ]
@@ -620,6 +630,7 @@ impl Project {
             structural_heading: heading,
             table,
             caption,
+            source,
             footnote,
             bibliography,
             code,
