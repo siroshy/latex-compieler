@@ -1517,6 +1517,83 @@ blocks:
     fs::remove_dir_all(&output).expect("удаление результатов теста");
 }
 
+#[test]
+fn exports_matrices_delimiters_align_and_section_equation_numbers() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-formulas-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Проверка формул
+numbering:
+  equations: section
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r"\section{Первая}
+Первая формула~\ref{eq:first}, строка~\ref{eq:row1} и~\ref{eq:row2}.
+
+\begin{equation}
+  A = \begin{pmatrix} a & b \\ c & d \end{pmatrix}\label{eq:first}
+\end{equation}
+
+Ограничители $\left( \frac{a}{b} \right)$ и случаи
+$\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}$.
+
+\begin{align}
+  x &= y + 1 \label{eq:row1} \\
+  z &= \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix} \label{eq:row2}
+\end{align}
+
+\section{Вторая}
+После нового раздела~\ref{eq:second}.
+
+\begin{equation}
+  \begin{aligned} a &= b \\ c &= d \end{aligned}\label{eq:second}
+\end{equation}
+",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "<m:m>",
+        "<m:d>",
+        "<m:eqArr>",
+        "SEQ Уравнение",
+        "REF Target",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    // Номера строк align и формулы следующего раздела ссылки получают из модели.
+    for number in ["1.1", "1.2", "1.3", "2.1"] {
+        let tag = format!(">{number}</w:t>");
+        assert!(
+            body.matches(&tag).count() >= 2,
+            "номер {number} должен быть и у формулы, и у ссылки"
+        );
+    }
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
