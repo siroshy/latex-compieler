@@ -21,6 +21,7 @@ mod model;
 mod pdf;
 mod templates;
 mod title_page;
+mod typography;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

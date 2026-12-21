@@ -16,6 +16,7 @@ pub use lists::{BULLET, List, ListEntry, ListKind};
 use crate::Result;
 use crate::config::valid_key;
 use crate::math::{self, Math};
+use crate::typography::{self, PROTECTED, Typography};
 use std::path::{Path, PathBuf};
 
 /// Узел внутри абзаца, подписи, ячейки или текста сноски.
@@ -85,12 +86,17 @@ pub enum SourceBlock {
 ///
 /// Новые объявления остаются в таблице для последующих файлов. Ошибки
 /// блочного разбора привязываются к началу соответствующего блока.
-pub fn parse_file(path: &Path, definitions: &mut Definitions) -> Result<Vec<Located>> {
+pub fn parse_file(
+    path: &Path,
+    definitions: &mut Definitions,
+    typography: &Typography,
+) -> Result<Vec<Located>> {
     let lines = definitions.expand_source(path)?;
     let mut parser = Parser {
         lines: &lines,
         current: 0,
         blocks: Vec::new(),
+        typography,
     };
     while parser.current < parser.lines.len() {
         let line = parser.lines[parser.current].number;
@@ -106,9 +112,20 @@ struct Parser<'a> {
     lines: &'a [SourceLine],
     current: usize,
     blocks: Vec<Located>,
+    typography: &'a Typography,
 }
 
 impl Parser<'_> {
+    /// Применяет типографские правила к встроенным узлам одного абзаца.
+    pub(super) fn transform_inlines(&self, nodes: &mut [Inline]) {
+        typography::transform_inlines(self.typography, nodes);
+    }
+
+    /// Применяет типографские правила к простой строке заголовка или метки.
+    pub(super) fn transform_text(&self, text: &str) -> String {
+        typography::transform_text(self.typography, text)
+    }
+
     /// Продвигает курсор на следующий блок или через пустую строку.
     ///
     /// Блочная команда распознаётся по началу строки. В остальных случаях
@@ -142,7 +159,8 @@ impl Parser<'_> {
                 let mut tail = text;
                 control(&mut tail)?;
                 let style = key(group(&mut tail)?)?.to_owned();
-                let text = parse_inline(group(&mut tail)?, true, 0)?;
+                let mut text = parse_inline(group(&mut tail)?, true, 0)?;
+                self.transform_inlines(&mut text);
                 require_empty(tail)?;
                 SourceBlock::Paragraph {
                     text,
@@ -156,7 +174,8 @@ impl Parser<'_> {
                 if path.as_os_str().is_empty() {
                     return Err("у рисунка отсутствует путь к файлу".into());
                 }
-                let caption = parse_inline(group(&mut tail)?, false, 0)?;
+                let mut caption = parse_inline(group(&mut tail)?, false, 0)?;
+                self.transform_inlines(&mut caption);
                 let label = key(group(&mut tail)?)?.to_owned();
                 require_empty(tail)?;
                 SourceBlock::Figure {
@@ -202,7 +221,7 @@ impl Parser<'_> {
         if starred {
             tail = &tail[1..];
         }
-        let title = plain(group(&mut tail)?.trim())?;
+        let title = self.transform_text(&plain(group(&mut tail)?.trim())?);
         if title.is_empty() {
             return Err("у заголовка отсутствует текст".into());
         }
@@ -239,7 +258,8 @@ impl Parser<'_> {
             fragment.push_str(next_line);
             self.current += 1;
         }
-        for text in parse_paragraphs(&fragment)? {
+        for mut text in parse_paragraphs(&fragment)? {
+            self.transform_inlines(&mut text);
             self.blocks.push(Located {
                 line: line_number,
                 kind: SourceBlock::Paragraph { text, style: None },
@@ -261,7 +281,8 @@ impl Parser<'_> {
         if language.chars().any(char::is_control) {
             return Err("язык блока кода содержит управляющие символы".into());
         }
-        let caption = parse_inline(group(&mut tail)?, false, 0)?;
+        let mut caption = parse_inline(group(&mut tail)?, false, 0)?;
+        self.transform_inlines(&mut caption);
         let label = key(group(&mut tail)?)?.to_owned();
         require_empty(tail)?;
         let mut code_lines = Vec::new();
@@ -307,7 +328,8 @@ impl Parser<'_> {
     /// Первая непустая строка задаёт число ячеек. Пустые строки пропускаются,
     /// а конечная команда переноса ряда снимается до разбора ячеек.
     fn table(&mut self, mut tail: &str) -> Result<SourceBlock> {
-        let caption = parse_inline(group(&mut tail)?, false, 0)?;
+        let mut caption = parse_inline(group(&mut tail)?, false, 0)?;
+        self.transform_inlines(&mut caption);
         let label = key(group(&mut tail)?)?.to_owned();
         require_empty(tail)?;
         let mut rows: Vec<Vec<Cell>> = Vec::new();
@@ -330,7 +352,11 @@ impl Parser<'_> {
             let row = row.strip_suffix(r"\\").unwrap_or(row);
             let cells = split_cells(row)
                 .into_iter()
-                .map(|cell| parse_inline(cell.trim(), false, 0))
+                .map(|cell| {
+                    let mut nodes = parse_inline(cell.trim(), false, 0)?;
+                    self.transform_inlines(&mut nodes);
+                    Ok(nodes)
+                })
                 .collect::<Result<Vec<_>>>()?;
             if rows.first().is_some_and(|first| first.len() != cells.len()) {
                 return Err(format!(
@@ -502,6 +528,7 @@ fn parse_span(
         if input.starts_with('\\') {
             let name = control(input)?;
             if let Some(literal) = escaped_character(name) {
+                text.push(PROTECTED);
                 text.push(literal);
                 continue;
             }
@@ -557,7 +584,7 @@ fn parse_span(
 fn escaped_character(name: &str) -> Option<char> {
     let mut chars = name.chars();
     let first = chars.next()?;
-    (chars.next().is_none() && r"%$&#_{}~\ ".contains(first)).then_some(first)
+    (chars.next().is_none() && "%$&#_{}~\\ -\"".contains(first)).then_some(first)
 }
 
 /// Разбирает заголовок или метку пункта как текст с экранированием.
@@ -566,7 +593,9 @@ fn plain(mut input: &str) -> Result<String> {
     while let Some(ch) = input.chars().next() {
         if ch == '\\' {
             let name = control(&mut input)?;
-            output.push(escaped_character(name).ok_or("в заголовке требуется обычный текст")?);
+            let literal = escaped_character(name).ok_or("в заголовке требуется обычный текст")?;
+            output.push(PROTECTED);
+            output.push(literal);
         } else {
             output.push(if ch == '~' { '\u{a0}' } else { ch });
             input = &input[ch.len_utf8()..];

@@ -6,6 +6,7 @@
 
 use crate::code::{CodeStyle, load_code_style};
 use crate::title_page::{TitlePage, TitlePageInput};
+use crate::typography::Typography;
 use crate::{Result, read_text};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -29,6 +30,7 @@ pub struct Project {
     pub style_files: Vec<PathBuf>,
     pub code_style: Option<PathBuf>,
     pub bibliography: Option<PathBuf>,
+    pub typography: Typography,
 }
 
 /// Исходное содержимое `project.yaml` до загрузки внешней разметки титульника.
@@ -51,6 +53,8 @@ struct Manifest {
     style_files: Vec<PathBuf>,
     code_style: Option<PathBuf>,
     bibliography: Option<PathBuf>,
+    #[serde(default)]
+    typography: Typography,
 }
 
 /// Подключаемый исходник и необязательный уровень его первого обычного заголовка.
@@ -320,6 +324,7 @@ impl Project {
             style_files: manifest.style_files,
             code_style: manifest.code_style,
             bibliography: manifest.bibliography,
+            typography: manifest.typography,
         })
     }
 

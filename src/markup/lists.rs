@@ -6,6 +6,7 @@
 
 use super::{Inline, Parser, command_name, control, group, parse_paragraphs, plain, require_empty};
 use crate::Result;
+use crate::typography::{Typography, transform_inlines};
 
 /// Вид маркера по умолчанию для пунктов списка.
 #[derive(Clone, Copy)]
@@ -72,7 +73,7 @@ impl Parser<'_> {
                 Some("item" | "end") => {
                     // Следующий пункт и закрывающая команда завершают текущий
                     // абзац так же, как пустая строка внутри пункта.
-                    flush(&mut text, &mut entries)?;
+                    flush(&mut text, &mut entries, self.typography)?;
                     if started {
                         if entries.is_empty() {
                             return Err("у пункта списка отсутствует текст".into());
@@ -104,7 +105,7 @@ impl Parser<'_> {
                         let (value, rest) = tail
                             .split_once(']')
                             .ok_or("не закрыта метка пункта списка")?;
-                        label = Some(plain(value.trim())?);
+                        label = Some(self.transform_text(&plain(value.trim())?));
                         line = rest.trim_start();
                     }
                 }
@@ -125,7 +126,7 @@ impl Parser<'_> {
                         }
                     };
                     require_empty(nested)?;
-                    flush(&mut text, &mut entries)?;
+                    flush(&mut text, &mut entries, self.typography)?;
                     let nested = self.list(nested_kind, "")?;
                     entries.push(ListEntry::List(nested));
                     continue;
@@ -133,7 +134,7 @@ impl Parser<'_> {
                 _ => {}
             }
             if line.is_empty() {
-                flush(&mut text, &mut entries)?;
+                flush(&mut text, &mut entries, self.typography)?;
             } else if started {
                 if !text.is_empty() {
                     text.push(' ');
@@ -149,12 +150,15 @@ impl Parser<'_> {
 }
 
 /// Превращает накопленные строки в абзацы и очищает буфер текущего текста.
-fn flush(text: &mut String, entries: &mut Vec<ListEntry>) -> Result<()> {
-    entries.extend(
-        parse_paragraphs(text)?
-            .into_iter()
-            .map(ListEntry::Paragraph),
-    );
+fn flush(
+    text: &mut String,
+    entries: &mut Vec<ListEntry>,
+    typography: &Typography,
+) -> Result<()> {
+    for mut paragraph in parse_paragraphs(text)? {
+        transform_inlines(typography, &mut paragraph);
+        entries.push(ListEntry::Paragraph(paragraph));
+    }
     text.clear();
     Ok(())
 }

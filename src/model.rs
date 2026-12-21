@@ -150,7 +150,7 @@ impl Document {
         let mut assembly = Assembly::default();
         for entry in &project.files {
             let path = root.join(&entry.path);
-            let blocks = markup::parse_file(&path, &mut definitions)?;
+            let blocks = markup::parse_file(&path, &mut definitions, &project.typography)?;
             let shift = level_shift(&blocks, entry.level)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             for block in blocks {
