@@ -1,0 +1,32 @@
+enabled: true
+blocks:
+  - style: title_org
+    text: |
+      МИНОБРНАУКИ РОССИИ
+      «Государственный университет»
+  - spacer_mm: 10
+  - approval:
+      style: title_approval
+      heading_style: title_approval_heading
+      heading: УТВЕРЖДАЮ
+      role: Заведующий кафедрой
+      name: И. И. Иванов
+      date: «___» ____________ 20__ г.
+      width_mm: 85
+      align: right
+  - spacer_mm: 18
+  - style: title_theme
+    text: |
+      ВЫПУСКНАЯ КВАЛИФИКАЦИОННАЯ РАБОТА
+      Тема: Название темы работы
+  - spacer_mm: 24
+  - style: title_author
+    text: |
+      Выполнил: И. И. Иванов
+      Группа: ____
+      Руководитель: П. П. Петров
+  - spacer_mm: 32
+  - style: title_city
+    text: |
+      Москва
+      2026

@@ -11,11 +11,11 @@
 ; пользователей с повышением прав.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #ifndef VersionInfoVersion
-  #define VersionInfoVersion "0.1.0.0"
+  #define VersionInfoVersion "0.2.0.0"
 #endif
 
 #ifndef SourceDir
@@ -73,6 +73,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Шаблоны проектов устанавливаются в пользовательский каталог данных, чтобы
+; пользователь мог добавлять и изменять собственные шаблоны.
+Source: "{#SourceDir}\templates\*"; DestDir: "{localappdata}\latex-compiler\templates"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\latex-compiler"; Filename: "{app}\latex-compiler.exe"

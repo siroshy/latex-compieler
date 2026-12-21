@@ -1,5 +1,6 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::process::Stdio;
 use std::process::Command;
 
 #[test]
@@ -17,6 +18,347 @@ fn prints_compiler_version() {
         String::from_utf8_lossy(&result.stdout).trim(),
         format!("latex-compiler {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[test]
+fn lists_templates_and_initializes_default_project() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-init-default-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let project = root.join("project");
+    fs::create_dir(&project).expect("каталог проекта");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let list = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--list-templates"])
+        .output()
+        .expect("запуск списка шаблонов");
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let list_output = String::from_utf8_lossy(&list.stdout);
+    for id in ["project", "report", "coursework", "thesis", "article"] {
+        assert!(list_output.contains(id), "в списке нет шаблона {id}");
+    }
+    assert!(list_output.contains("(по умолчанию)"));
+
+    let init = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .arg("init")
+        .output()
+        .expect("запуск init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(project.join("project.yaml").is_file());
+    assert!(project.join("main.tex").is_file());
+    // Служебный файл метаданных не должен попадать в создаваемый проект.
+    assert!(!project.join("template.yaml").exists());
+    // Встроенные шаблоны скопированы в пользовательский каталог.
+    assert!(templates.join("project").join("project.yaml").is_file());
+
+    let check = Command::new(binary)
+        .current_dir(&project)
+        .arg("check")
+        .output()
+        .expect("проверка проекта");
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let repeated = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .arg("init")
+        .output()
+        .expect("повторный init");
+    assert!(!repeated.status.success());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
+fn initializes_all_builtin_templates() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-init-all-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+    for id in ["project", "report", "coursework", "thesis", "article"] {
+        let project = root.join(id);
+        fs::create_dir(&project).expect("каталог проекта");
+        let init = Command::new(binary)
+            .current_dir(&project)
+            .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+            .args(["init", "--template", id])
+            .output()
+            .expect("запуск init");
+        assert!(
+            init.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        let check = Command::new(binary)
+            .current_dir(&project)
+            .arg("check")
+            .output()
+            .expect("проверка проекта");
+        assert!(
+            check.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
+fn loads_custom_user_templates() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-init-custom-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let custom = templates.join("custom-source");
+    fs::create_dir_all(&custom).expect("каталог пользовательского шаблона");
+    fs::write(
+        custom.join("template.yaml"),
+        "name: custom\ntitle: Свой шаблон\ndescription: Пользовательский шаблон.\n",
+    )
+    .unwrap();
+    fs::write(
+        custom.join("project.yaml"),
+        "title: Свой проект\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        custom.join("text.tex"),
+        "Текст пользовательского проекта.\n",
+    )
+    .unwrap();
+    let project = root.join("project");
+    fs::create_dir(&project).expect("каталог проекта");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let list = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates"])
+        .output()
+        .expect("запуск списка шаблонов");
+    assert!(list.status.success());
+    let list_output = String::from_utf8_lossy(&list.stdout);
+    assert!(list_output.contains("custom — Свой шаблон"));
+
+    let init = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--template=custom"])
+        .output()
+        .expect("запуск init");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(project.join("project.yaml").is_file());
+    assert!(project.join("text.tex").is_file());
+    assert!(!project.join("template.yaml").exists());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
+fn installs_current_project_as_user_template() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-install-template-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let source = root.join("source-project");
+    fs::create_dir_all(source.join("build")).unwrap();
+    fs::create_dir_all(source.join(".git")).unwrap();
+    fs::write(
+        source.join("template.yaml"),
+        "name: my-template\ntitle: Мой шаблон\ndescription: Пользовательский шаблон.\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("project.yaml"),
+        "title: Мой проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(source.join("main.tex"), "Текст шаблона.\n").unwrap();
+    fs::write(source.join("build/old.pdf"), "old").unwrap();
+    fs::write(source.join(".git/HEAD"), "ref").unwrap();
+    fs::write(source.join("draft.tmp"), "temp").unwrap();
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let install = Command::new(binary)
+        .current_dir(&source)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let installed = templates.join("my-template");
+    assert!(installed.join("project.yaml").is_file());
+    assert!(installed.join("template.yaml").is_file());
+    assert!(installed.join("main.tex").is_file());
+    assert!(!installed.join("build").exists());
+    assert!(!installed.join(".git").exists());
+    assert!(!installed.join("draft.tmp").exists());
+
+    let list = Command::new(binary)
+        .current_dir(&root)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--list-templates"])
+        .output()
+        .expect("список шаблонов");
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("my-template — Мой шаблон"));
+
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let init = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["init", "--template", "my-template"])
+        .output()
+        .expect("init из пользовательского шаблона");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let check = Command::new(binary)
+        .current_dir(&project)
+        .arg("check")
+        .output()
+        .expect("проверка проекта");
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let repeated = Command::new(binary)
+        .current_dir(&source)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("повторная установка шаблона");
+    assert!(!repeated.status.success());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
+}
+
+#[test]
+fn rejects_invalid_template_structure_on_install() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-install-invalid-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("временная папка теста");
+    let templates = root.join("user-templates");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+
+    let without_metadata = root.join("without-metadata");
+    fs::create_dir(&without_metadata).unwrap();
+    fs::write(
+        without_metadata.join("project.yaml"),
+        "title: Проект без метаданных\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(without_metadata.join("main.tex"), "Текст.\n").unwrap();
+    let missing = Command::new(binary)
+        .current_dir(&without_metadata)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("template.yaml"));
+    assert!(!templates.join("without-metadata").exists());
+
+    let without_name = root.join("without-name");
+    fs::create_dir(&without_name).unwrap();
+    fs::write(without_name.join("template.yaml"), "title: Без имени\n").unwrap();
+    fs::write(
+        without_name.join("project.yaml"),
+        "title: Проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(without_name.join("main.tex"), "Текст.\n").unwrap();
+    let invalid_metadata = Command::new(binary)
+        .current_dir(&without_name)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!invalid_metadata.status.success());
+    assert!(!templates.join("without-name").exists());
+
+    let with_space = root.join("with-space");
+    fs::create_dir(&with_space).unwrap();
+    fs::write(
+        with_space.join("template.yaml"),
+        "name: my template\ntitle: С пробелом\n",
+    )
+    .unwrap();
+    fs::write(
+        with_space.join("project.yaml"),
+        "title: Проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(with_space.join("main.tex"), "Текст.\n").unwrap();
+    let invalid_name = Command::new(binary)
+        .current_dir(&with_space)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!invalid_name.status.success());
+    assert!(!templates.join("my template").exists());
+
+    let broken = root.join("broken-template");
+    fs::create_dir(&broken).unwrap();
+    fs::write(
+        broken.join("template.yaml"),
+        "name: broken-template\ntitle: Сломанный шаблон\n",
+    )
+    .unwrap();
+    fs::write(
+        broken.join("project.yaml"),
+        "title: Сломанный проект\nfiles:\n  - path: missing.tex\n",
+    )
+    .unwrap();
+    let invalid = Command::new(binary)
+        .current_dir(&broken)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .expect("запуск install template");
+    assert!(!invalid.status.success());
+    assert!(!templates.join("broken-template").exists());
+    fs::remove_dir_all(&root).expect("удаление временной папки");
 }
 
 #[test]
@@ -742,7 +1084,7 @@ fn stores_cached_page_numbers_in_docx_contents() {
     );
     let docx = docx.unwrap();
     let body = document_xml(&docx);
-    for (bookmark, page) in [("Target1", "3"), ("Target2", "4")] {
+    for (bookmark, page) in [("Target1", "1"), ("Target2", "2")] {
         let link = format!(r#"<w:hyperlink w:anchor="{bookmark}">"#);
         let anchor = body.find(&link).unwrap();
         let start = body[..anchor].rfind("<w:p>").unwrap();
@@ -766,6 +1108,1114 @@ fn stores_cached_page_numbers_in_docx_contents() {
         .read_to_string(&mut settings)
         .unwrap();
     assert!(settings.contains(r#"<w:updateFields w:val="true"/>"#));
+}
+
+#[test]
+fn exports_nested_lists_with_separate_markers_and_indents() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-nested-lists-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Вложенные списки\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r"\begin{enumerate}
+  \item Первый уровень.
+  \begin{itemize}
+    \item[-] Вложенный маркер.
+    \item Вложенный пункт с продолжением.
+
+      Второй абзац вложенного пункта.
+      \begin{enumerate}
+        \item Третий уровень.
+      \end{enumerate}
+  \end{itemize}
+  \item Второй пункт верхнего уровня.
+\end{enumerate}
+",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let docx = docx.unwrap();
+    let body = document_xml(&docx);
+    for fragment in [
+        "Первый уровень.",
+        "Вложенный маркер.",
+        "Вложенный пункт с\u{a0}продолжением.",
+        "Второй абзац вложенного пункта.",
+        "Третий уровень.",
+        "Второй пункт верхнего уровня.",
+        r#"<w:ilvl w:val="1"/>"#,
+        r#"<w:ilvl w:val="2"/>"#,
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(body.contains(r#"<w:ind w:left="1134" w:hanging="567"/>"#));
+    assert!(body.contains(r#"<w:ind w:left="1701" w:hanging="567"/>"#));
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    let mut numbering = String::new();
+    archive
+        .by_name("word/numbering.xml")
+        .unwrap()
+        .read_to_string(&mut numbering)
+        .unwrap();
+    assert!(numbering.contains(r#"<w:lvlText w:val="%2."/>"#));
+    assert!(numbering.contains(r#"<w:lvlText w:val="%3."/>"#));
+    assert!(numbering.contains(r#"<w:lvlText w:val="-"/>"#));
+}
+
+#[test]
+fn applies_typography_only_to_text_nodes_and_honors_manifest_rules() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-typography-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("code_style.yaml"),
+        "font: DejaVu Sans Mono\n",
+    )
+    .unwrap();
+    let manifest = |typography: &str| {
+        format!(
+            "title: Типографика\ncode_style: code_style.yaml\n{typography}files:\n  - path: text.tex\n"
+        )
+    };
+    fs::write(
+        output.join("project.yaml"),
+        manifest(""),
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r#"\section{Заголовок --- "раздела"}
+Текст --- с "кавычками" в 5 кг и \"литерал\", формула $a--b$.
+
+\begin{code}{python}{"Подпись --- кода"}{lst:demo}
+line = "---"
+value = "в 5 кг"
+\end{code}
+"#,
+    )
+    .unwrap();
+    let enabled = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "enabled"])
+        .output()
+        .unwrap();
+    let enabled_docx = fs::read(output.join("enabled/project.docx"));
+
+    fs::write(
+        output.join("project.yaml"),
+        manifest("typography:\n  dashes: false\n  quotes: false\n  non_breaking_spaces: false\n"),
+    )
+    .unwrap();
+    let disabled = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "disabled"])
+        .output()
+        .unwrap();
+    let disabled_docx = fs::read(output.join("disabled/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        enabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    assert!(
+        disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+
+    let body = document_xml(&enabled_docx.unwrap());
+    for fragment in [
+        "Заголовок — «раздела»",
+        "Текст — с\u{a0}«кавычками» в\u{a0}5\u{a0}кг и\u{a0}&quot;литерал&quot;",
+        "«Подпись — кода»",
+        "&quot;---&quot;",
+        "&quot;в 5 кг&quot;",
+        ">−</m:t>",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+
+    let body = document_xml(&disabled_docx.unwrap());
+    for fragment in [
+        "Заголовок --- &quot;раздела&quot;",
+        "Текст --- с &quot;кавычками&quot; в 5 кг и &quot;литерал&quot;",
+        "&quot;Подпись --- кода&quot;",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+}
+
+#[test]
+fn writes_document_metadata_to_pdf_and_docx_properties() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-metadata-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Проверка метаданных
+metadata:
+  author: Иван Петров
+  keywords: [отчёты, метрология]
+  subject: Измерения
+  date: 2026-05-17
+  language: en-US
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(output.join("text.tex"), "Текст.\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let docx = docx.unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap();
+    let mut core = String::new();
+    archive
+        .by_name("docProps/core.xml")
+        .unwrap()
+        .read_to_string(&mut core)
+        .unwrap();
+    let mut styles = String::new();
+    archive
+        .by_name("word/styles.xml")
+        .unwrap()
+        .read_to_string(&mut styles)
+        .unwrap();
+    for fragment in [
+        "<dc:title>Проверка метаданных</dc:title>",
+        "<dc:creator>Иван Петров</dc:creator>",
+        "<dc:subject>Измерения</dc:subject>",
+        "<cp:keywords>отчёты, метрология</cp:keywords>",
+        "<dc:language>en-US</dc:language>",
+        r#"<dcterms:created xsi:type="dcterms:W3CDTF">2026-05-17T00:00:00Z</dcterms:created>"#,
+        r#"<dcterms:modified xsi:type="dcterms:W3CDTF">2026-05-17T00:00:00Z</dcterms:modified>"#,
+    ] {
+        assert!(core.contains(fragment), "в core.xml нет {fragment:?}: {core}");
+    }
+    assert!(styles.contains(r#"<w:lang w:val="en-US"/>"#));
+    assert!(!styles.contains(r#"<w:lang w:val="ru-RU"/>"#));
+
+    for (metadata, expected) in [
+        ("date: 17.05.2026", "metadata.date"),
+        ("language: en US", "metadata.language"),
+        ("unknown: value", "unknown field"),
+    ] {
+        fs::write(
+            output.join("project.yaml"),
+            format!("title: Ошибка\nmetadata:\n  {metadata}\nfiles:\n  - path: text.tex\n"),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+}
+
+#[test]
+fn substitutes_title_page_variables_and_shares_them_with_metadata() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-title-vars-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Отчёт об измерениях
+title_page: title_page.yaml
+variables:
+  author: И. И. Иванов
+  supervisor: П. П. Петров
+  group: ИТ-21
+  city: Москва
+  year: 2026
+  motto: "{{ missing }}"
+style_files: [styles.yaml]
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("styles.yaml"),
+        "base:\n  line_spacing: 1\n  first_line_mm: 0\n  align: center\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("title_page.yaml"),
+        r#"enabled: true
+blocks:
+  - style: base
+    text: |
+      {{ title }}
+      {{ author }}, группа {{ group }}
+      {{ city }}, {{ year }}
+      {{ motto }}
+  - signature:
+      style: base
+      role: Руководитель группы {{ group }}
+      name: "{{ supervisor }}"
+      date: "{{ year }} г."
+  - row:
+      columns:
+        - blocks:
+            - approval:
+                style: base
+                heading: УТВЕРЖДАЮ
+                role: Заведующий {{ city }}
+                name: "{{ supervisor }}"
+                date: "{{ year }}"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\structsection{Введение}\nТекст.\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let docx = docx.unwrap();
+    let body = document_xml(&docx);
+    for fragment in [
+        "Отчёт об измерениях",
+        "И. И. Иванов, группа ИТ-21",
+        "Москва, 2026",
+        "{{ missing }}",
+        "Руководитель группы ИТ-21",
+        "П. П. Петров",
+        "Заведующий Москва",
+        "2026 г.",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(!body.contains("{{ author }}"));
+    assert!(!body.contains("{{ supervisor }}"));
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap();
+    let mut core = String::new();
+    archive
+        .by_name("docProps/core.xml")
+        .unwrap()
+        .read_to_string(&mut core)
+        .unwrap();
+    assert!(core.contains("<dc:creator>И. И. Иванов</dc:creator>"));
+    assert!(core.contains(">2026-01-01T00:00:00Z</dcterms:created>"));
+
+    let error_cases = [
+        (
+            "enabled: true\nblocks:\n  - style: base\n    text: \"{{ missing }}\"\n",
+            "блок титульной страницы №1: поле text: неизвестная переменная \"missing\"",
+        ),
+        (
+            "enabled: true\nblocks:\n  - style: base\n    text: \"{{ bad-name }}\"\n",
+            "блок титульной страницы №1: поле text: некорректное имя переменной \"bad-name\"",
+        ),
+        (
+            "enabled: true\nblocks:\n  - style: base\n    text: \"{{ author\"\n",
+            "блок титульной страницы №1: поле text: незакрытая подстановка переменной",
+        ),
+        (
+            "enabled: true\nblocks:\n  - row:\n      columns:\n        - blocks:\n            - signature:\n                style: base\n                role: \"{{ missing }}\"\n                name: И. И. Иванов\n",
+            "блок титульной страницы №1, колонка 1, блок 1: поле role: неизвестная переменная \"missing\"",
+        ),
+    ];
+    for (title_page, expected) in error_cases {
+        fs::write(output.join("title_page.yaml"), title_page).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::write(
+        output.join("title_page.yaml"),
+        "enabled: true\nblocks:\n  - style: base\n    text: Текст\n",
+    )
+    .unwrap();
+    for (project, expected) in [
+        (
+            "title: Проверка\nvariables:\n  title: Другое\nfiles:\n  - path: text.tex\n",
+            "переменная title задаётся полем title",
+        ),
+        (
+            "title: Проверка\nvariables:\n  bad-name: значение\nfiles:\n  - path: text.tex\n",
+            "некорректное имя переменной",
+        ),
+    ] {
+        fs::write(output.join("project.yaml"), project).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+}
+
+#[test]
+fn exports_matrices_delimiters_align_and_section_equation_numbers() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-formulas-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Проверка формул
+numbering:
+  equations: section
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r"\section{Первая}
+Первая формула~\ref{eq:first}, строка~\ref{eq:row1} и~\ref{eq:row2}.
+
+\begin{equation}
+  A = \begin{pmatrix} a & b \\ c & d \end{pmatrix}\label{eq:first}
+\end{equation}
+
+Ограничители $\left( \frac{a}{b} \right)$ и случаи
+$\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}$.
+
+\begin{align}
+  x &= y + 1 \label{eq:row1} \\
+  z &= \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix} \label{eq:row2}
+\end{align}
+
+\section{Вторая}
+После нового раздела~\ref{eq:second}.
+
+\begin{equation}
+  \begin{aligned} a &= b \\ c &= d \end{aligned}\label{eq:second}
+\end{equation}
+",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "<m:m>",
+        "<m:d>",
+        "<m:eqArr>",
+        "SEQ Уравнение",
+        "REF Target",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    // Номера строк align и формулы следующего раздела ссылки получают из модели.
+    for number in ["1.1", "1.2", "1.3", "2.1"] {
+        let tag = format!(">{number}</w:t>");
+        assert!(
+            body.matches(&tag).count() >= 2,
+            "номер {number} должен быть и у формулы, и у ссылки"
+        );
+    }
+}
+
+#[test]
+fn exports_sized_svg_figure_and_reports_invalid_options() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-svg-figure-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Рисунки\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("diagram.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#336699"/></svg>"##,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\figure{diagram.svg}{Схема}{fig:diagram}[width=80mm]\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+
+    for (text, expected) in [
+        (
+            "\\figure{diagram.svg}{Схема}{fig:diagram}[unknown=1]\n",
+            "неизвестный параметр рисунка",
+        ),
+        (
+            "\\figure{diagram.svg}{Схема}{fig:diagram}[width=10mm, scale=2]\n",
+            "scale нельзя сочетать",
+        ),
+    ] {
+        fs::write(output.join("text.tex"), text).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+    let docx = docx.unwrap();
+    let body = document_xml(&docx);
+    assert!(body.contains("Схема"));
+    // 80 × 40 мм в единицах DrawingML: 1 мм = 36000 EMU.
+    assert!(body.contains(r#"<wp:extent cx="2880000" cy="1440000"/>"#));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    assert!(archive.by_name("word/media/image1.png").is_ok());
+}
+
+#[test]
+fn exports_tables_with_widths_alignment_merged_cells_and_source() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-tables-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Таблицы
+page:
+  format: a4
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    let mut long_table = String::from("\\begin{table}{Длинная таблица}{tab:long}\n");
+    for index in 0..60 {
+        long_table.push_str(&format!("Строка {index} & Значение {index} \\\\\n"));
+    }
+    long_table.push_str("\\end{table}\n");
+    fs::write(
+        output.join("text.tex"),
+        format!(
+            r"\section{{Таблицы}}
+Ссылка на таблицу~\ref{{tab:merged}}.
+
+\begin{{table}}{{Объединённая\label{{tab:merged}}}}[widths=30mm,1,2; align=left,center,right]
+\multicolumn{{2}}{{c}}{{Заголовок}} & Правая \\
+\multirow{{2}}{{*}}{{Левая}} & A & B \\
+ & C & D \\
+\end{{table}}
+\source{{Данные измерений}}
+
+{long_table}"
+        ),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+
+    for (text, expected) in [
+        (
+            "\\begin{table}{Таблица}{tab:bad}[widths=1,2,3]\nA & B \\\\\n\\end{table}\n",
+            "число ширин столбцов",
+        ),
+        (
+            "\\begin{table}{Таблица}{tab:bad}[align=left,center,right]\nA & B \\\\\n\\end{table}\n",
+            "число выравниваний столбцов",
+        ),
+        (
+            "\\begin{table}{Таблица}{tab:bad}\nA & B \\\\\nC \\\\\n\\end{table}\n",
+            "не заполняют все столбцы",
+        ),
+    ] {
+        fs::write(output.join("text.tex"), text).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "Объединённая",
+        "Заголовок",
+        "Правая",
+        "Левая",
+        "Источник: ",
+        "Данные измерений",
+        r#"<w:gridSpan w:val="2"/>"#,
+        r#"<w:vMerge w:val="restart"/>"#,
+        "<w:vMerge/>",
+        r#"<w:gridCol w:w="1701"/>"#,
+        r#"<w:gridCol w:w="5102"/>"#,
+        r#"<w:jc w:val="center"/>"#,
+        r#"<w:jc w:val="right"/>"#,
+        "REF Target",
+        "Строка 59",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+}
+
+#[test]
+fn exports_landscape_sections_appendices_and_first_page_furniture() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-sections-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Секции и приложения
+title_page: true
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r"\structsection{Введение}
+Текст введения.
+
+\section{Методы}\label{sec:methods}
+Описание методов.
+
+\begin{landscape}
+\section{Альбомный раздел}\label{sec:wide}
+Широкая таблица.
+\end{landscape}
+
+Обратно в портрет.
+
+\appendix
+\section{Дополнительные данные}\label{app:data}
+Текст приложения.
+\subsection{Подробности}\label{app:details}
+Текст подраздела.
+
+\section{Ещё приложение}\label{app:more}
+Ссылки: \ref{app:data}, \ref{app:details}, \ref{app:more}.
+",
+    )
+    .unwrap();
+    let first = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "first"])
+        .output()
+        .unwrap();
+    let first_pdf = fs::read(output.join("first/project.pdf"));
+    let first_docx = fs::read(output.join("first/project.docx"));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(first_pdf.unwrap().starts_with(b"%PDF-"));
+    let body = document_xml(&first_docx.unwrap());
+    for fragment in [
+        r#"<w:pgNumType w:fmt="upperRoman" w:start="1"/>"#,
+        r#"<w:pgNumType w:fmt="decimal" w:start="1"/>"#,
+        r#"<w:pgNumType w:fmt="decimal"/>"#,
+        r#"<w:pgSz w:w="16838" w:h="11906"/>"#,
+        r#"<w:pgSz w:w="11906" w:h="16838"/>"#,
+        r#"<w:titlePg/>"#,
+        "А Дополнительные данные",
+        "А.1 Подробности",
+        "Б Ещё приложение",
+        "Ссылки: ",
+        ">А</w:t>",
+        ">А.1</w:t>",
+        ">Б</w:t>",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(body.matches("<w:sectPr>").count() >= 4);
+    assert!(!body.contains(r"REF Target4 \w"));
+
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Первая страница
+page:
+  header: Основной верхний
+  footer: Основной нижний
+  number_pages: true
+  first_page:
+    header: Первый верхний
+    footer: Первый нижний
+    number_pages: false
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(output.join("text.tex"), "\\section{Раздел}\nТекст.\n").unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "second"])
+        .output()
+        .unwrap();
+    let second_pdf = fs::read(output.join("second/project.pdf"));
+    let second_docx = fs::read(output.join("second/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second_pdf.unwrap().starts_with(b"%PDF-"));
+    let docx = second_docx.unwrap();
+    let body = document_xml(&docx);
+    for fragment in [
+        r#"<w:headerReference w:type="first" r:id="HeaderFirst"/>"#,
+        r#"<w:footerReference w:type="first" r:id="FooterFirst"/>"#,
+        r#"<w:titlePg/>"#,
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    let mut header = String::new();
+    archive
+        .by_name("word/headerFirst.xml")
+        .unwrap()
+        .read_to_string(&mut header)
+        .unwrap();
+    let mut footer = String::new();
+    archive
+        .by_name("word/footerFirst.xml")
+        .unwrap()
+        .read_to_string(&mut footer)
+        .unwrap();
+    assert!(header.contains("Первый верхний"));
+    assert!(footer.contains("Первый нижний"));
+    assert!(!footer.contains("PAGE"));
+}
+
+#[test]
+fn exports_pageref_autoref_object_lists_and_citation_ranges() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-refs-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Ссылки и списки
+code_style: code_style.yaml
+bibliography: refs.yaml
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    fs::write(output.join("code_style.yaml"), "font: DejaVu Sans Mono\n").unwrap();
+    fs::write(
+        output.join("refs.yaml"),
+        "sources:\n  a: Источник A\n  b: Источник B\n  c: Источник C\n  d: Источник D\n  e: Источник E\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("plot.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r#"\structsection{Введение}
+См. \autoref{sec:second} и страницу \pageref{sec:second}.
+Цитаты: \cite{a,b,c}, \cite{a,b}, \cite[2-3]{c,d,e}.
+
+\pagebreak
+\section{Второй}\label{sec:second}
+На странице~\pageref{eq:one}. \autoref{eq:one}, \autoref{fig:one}, \autoref{tab:one}, \autoref{lst:one}.
+
+\begin{equation}
+  x = 1\label{eq:one}
+\end{equation}
+
+\begin{table}{Таблица один}{tab:one}
+A & B \\
+\end{table}
+
+\begin{code}{python}{Код}{lst:one}
+x = 1
+\end{code}
+
+\figure{plot.svg}{График}{fig:one}[width=20mm]
+
+\listoffigures
+\listoftables
+\listoflistings
+"#,
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "PAGEREF Target",
+        "рисунок 1",
+        "таблица 1",
+        "формула 1",
+        "листинг 1",
+        "раздел 1",
+        ">1–3</w:t>",
+        "с. 2-3",
+        "СПИСОК РИСУНКОВ",
+        "СПИСОК ТАБЛИЦ",
+        "СПИСОК ЛИСТИНГОВ",
+        "Рисунок 1 — График",
+        "Таблица 1 — Таблица один",
+        "Листинг 1 — Код",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+    assert!(body.contains(r#"<w:instrText xml:space="preserve"> PAGEREF Target"#));
+    // У списка объектов должна быть сохранена страница из вёрстки PDF.
+    let list = body.find("СПИСОК РИСУНКОВ").unwrap();
+    let entry = body[list..].find("Рисунок 1 — График").unwrap() + list;
+    let paragraph_start = body[..entry].rfind("<w:p>").unwrap();
+    let paragraph_end = entry + body[entry..].find("</w:p>").unwrap();
+    assert!(body[paragraph_start..paragraph_end].contains(">2</w:t>"));
+}
+
+#[test]
+fn applies_docx_overrides_and_warns_about_unpredictable_layout() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-docx-settings-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(output.join("text.tex"), "Текст.\n").unwrap();
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Настройки DOCX
+docx:
+  page:
+    format: a3
+    margins_mm: { top: 10, right: 10, bottom: 10, left: 10 }
+  styles:
+    body:
+      font: Arial
+      size_pt: 12
+      line_spacing: 1
+      first_line_mm: 0
+    headings:
+      1:
+        size_pt: 16
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--format", "docx", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let docx = fs::read(output.join("build/project.docx")).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("Предупреждение"));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&docx)).unwrap();
+    let mut styles = String::new();
+    archive
+        .by_name("word/styles.xml")
+        .unwrap()
+        .read_to_string(&mut styles)
+        .unwrap();
+    let normal = styles
+        .find(r#"w:styleId="Normal""#)
+        .map(|start| &styles[start..styles[start..].find("</w:style>").unwrap() + start])
+        .unwrap();
+    assert!(normal.contains(r#"w:ascii="Arial""#));
+    assert!(normal.contains(r#"<w:sz w:val="24"/>"#));
+    let body = document_xml(&docx);
+    assert!(body.contains(r#"<w:pgSz w:w="16838" w:h="23811"/>"#));
+    assert!(body.contains(
+        r#"<w:pgMar w:top="567" w:right="567" w:bottom="567" w:left="567""#
+    ));
+
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Предупреждение DOCX
+styles:
+  body:
+    font: Liberation Serif
+    size_pt: 13.3
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    let warned = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--format", "docx", "--out-dir", "warn"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+    assert!(
+        warned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warned.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&warned.stderr);
+    assert!(stderr.contains("Предупреждение"), "{stderr}");
+    assert!(stderr.contains("обновите поля"), "{stderr}");
+}
+
+#[test]
+fn removes_and_updates_templates_with_confirmation_and_protection() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-template-manage-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let templates = root.join("user-templates");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+
+    let list = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    assert!(templates.join("report/project.yaml").is_file());
+
+    let protected = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "remove", "report", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!protected.status.success());
+    assert!(
+        String::from_utf8_lossy(&protected.stderr).contains("защищён от удаления"),
+        "{}",
+        String::from_utf8_lossy(&protected.stderr)
+    );
+    assert!(templates.join("report/project.yaml").is_file());
+
+    let source = root.join("custom-source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("template.yaml"),
+        "name: my-template\ntitle: Мой шаблон\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("project.yaml"),
+        "title: Мой проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(source.join("main.tex"), "Текст.\n").unwrap();
+    let install = Command::new(binary)
+        .current_dir(&source)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let installed = templates.join("my-template");
+    assert!(installed.is_dir());
+
+    let mut cancelled = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "remove", "my-template"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cancelled
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"n\n")
+        .unwrap();
+    let cancelled = cancelled.wait_with_output().unwrap();
+    assert!(!cancelled.status.success());
+    assert!(installed.is_dir());
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("отменено"));
+
+    let removed = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "remove", "my-template", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!installed.exists());
+
+    fs::write(
+        templates.join("report/project.yaml"),
+        "title: Испорчено\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    let custom_dir = templates.join("custom-kept");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(
+        custom_dir.join("template.yaml"),
+        "name: custom-kept\ntitle: Свой\n",
+    )
+    .unwrap();
+    let update = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "update"])
+        .output()
+        .unwrap();
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    let updated = fs::read_to_string(templates.join("report/project.yaml")).unwrap();
+    assert!(!updated.contains("Испорчено"));
+    assert!(custom_dir.join("template.yaml").is_file());
+
+    let missing = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "update", "missing"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("не найден"));
+    fs::remove_dir_all(&root).expect("удаление результатов теста");
 }
 
 fn document_xml(bytes: &[u8]) -> String {

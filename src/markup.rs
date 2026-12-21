@@ -11,11 +11,13 @@ mod lists;
 pub use definitions::Definitions;
 use definitions::SourceLine;
 
-pub use lists::{BULLET, List, ListKind};
+pub use lists::{BULLET, List, ListEntry, ListKind};
 
 use crate::Result;
-use crate::config::valid_key;
+use crate::config::{Align, valid_key};
 use crate::math::{self, Math};
+use crate::typography::{self, PROTECTED, Typography};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Узел внутри абзаца, подписи, ячейки или текста сноски.
@@ -29,13 +31,114 @@ pub enum Inline {
     Bold(Vec<Inline>),
     Italic(Vec<Inline>),
     Reference(String),
-    Cite(Vec<String>),
+    PageReference(String),
+    AutoReference(String),
+    Cite {
+        keys: Vec<String>,
+        pages: Option<String>,
+    },
     Math(Math),
     Footnote(Vec<Inline>, usize),
 }
 
-/// Содержимое одной ячейки таблицы.
-pub type Cell = Vec<Inline>;
+/// Ячейка таблицы с содержимым и объединением по горизонтали и вертикали.
+pub struct Cell {
+    pub content: Vec<Inline>,
+    pub colspan: usize,
+    pub rowspan: usize,
+}
+
+/// Заданная ширина столбца таблицы до распределения по ширине текста.
+pub enum ColumnWidth {
+    FixedMm(f64),
+    Weight(f64),
+}
+
+/// Параметры оформления таблицы из необязательного аргумента в квадратных скобках.
+#[derive(Default)]
+pub struct TableOptions {
+    pub widths: Option<Vec<ColumnWidth>>,
+    pub align: Option<Vec<Align>>,
+}
+
+impl TableOptions {
+    /// Разрешает ширины и выравнивание столбцов для готовой таблицы.
+    ///
+    /// Фиксированные ширины в миллиметрах вычитаются из ширины текста,
+    /// оставшееся место делится пропорционально весам. Если заданы только
+    /// фиксированные ширины, разница добавляется последнему столбцу, чтобы
+    /// таблица занимала всю доступную ширину.
+    pub fn resolve(
+        &self,
+        columns: usize,
+        text_width_mm: f64,
+        default_align: Align,
+    ) -> Result<(Vec<f64>, Vec<Align>)> {
+        let widths = match &self.widths {
+            None => vec![text_width_mm / columns as f64; columns],
+            Some(items) => {
+                if items.len() != columns {
+                    return Err(format!(
+                        "число ширин столбцов ({}) не совпадает с числом столбцов таблицы ({columns})",
+                        items.len()
+                    )
+                    .into());
+                }
+                let mut fixed_total = 0.0;
+                let mut weight_total = 0.0;
+                for item in items {
+                    match item {
+                        ColumnWidth::FixedMm(width) => fixed_total += width,
+                        ColumnWidth::Weight(weight) => weight_total += weight,
+                    }
+                }
+                if fixed_total > text_width_mm + 0.001 {
+                    return Err(
+                        "сумма фиксированных ширин столбцов больше ширины области текста".into(),
+                    );
+                }
+                let remaining = text_width_mm - fixed_total;
+                let mut result = Vec::with_capacity(columns);
+                for item in items {
+                    result.push(match item {
+                        ColumnWidth::FixedMm(width) => *width,
+                        ColumnWidth::Weight(weight) if weight_total > 0.0 => {
+                            remaining * weight / weight_total
+                        }
+                        ColumnWidth::Weight(_) => 0.0,
+                    });
+                }
+                if weight_total == 0.0
+                    && let Some(last) = result.last_mut()
+                {
+                    *last += remaining;
+                }
+                result
+            }
+        };
+        let align = match &self.align {
+            None => {
+                let align = if default_align == Align::Justify {
+                    Align::Left
+                } else {
+                    default_align
+                };
+                vec![align; columns]
+            }
+            Some(items) => {
+                if items.len() != columns {
+                    return Err(format!(
+                        "число выравниваний столбцов ({}) не совпадает с числом столбцов таблицы ({columns})",
+                        items.len()
+                    )
+                    .into());
+                }
+                items.clone()
+            }
+        };
+        Ok((widths, align))
+    }
+}
 
 /// Разобранный блок и номер первой строки исходника, начиная с единицы.
 pub struct Located {
@@ -58,17 +161,19 @@ pub enum SourceBlock {
     },
     Equation {
         math: Math,
-        label: Option<String>,
+        labels: Vec<Option<String>>,
     },
     Figure {
         path: PathBuf,
         caption: Vec<Inline>,
         label: String,
+        options: FigureOptions,
     },
     Table {
         rows: Vec<Vec<Cell>>,
         caption: Vec<Inline>,
         label: String,
+        options: TableOptions,
     },
     Code {
         language: String,
@@ -77,20 +182,87 @@ pub enum SourceBlock {
         label: String,
     },
     List(List),
+    Source {
+        text: Vec<Inline>,
+    },
+    Section {
+        landscape: bool,
+    },
+    ListOf {
+        kind: FloatKind,
+    },
+    Appendix,
     Bibliography,
     PageBreak,
+}
+
+/// Вид списка объектов документа.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatKind {
+    Figures,
+    Tables,
+    Listings,
+}
+
+/// Параметры размера рисунка из необязательного аргумента `[width=80mm]`.
+#[derive(Default)]
+pub struct FigureOptions {
+    pub width_mm: Option<f64>,
+    pub height_mm: Option<f64>,
+    pub scale: Option<f64>,
+}
+
+impl FigureOptions {
+    /// Масштабирует естественный размер с сохранением пропорций и ограничений.
+    ///
+    /// Явные ширина и высота вместе задают область, в которую вписывается
+    /// рисунок; недостающая сторона вычисляется пропорционально. Затем
+    /// результат дополнительно уменьшается до максимальных размеров области.
+    pub fn resolve(
+        &self,
+        natural_width_mm: f64,
+        natural_height_mm: f64,
+        max_width_mm: f64,
+        max_height_mm: f64,
+    ) -> (f64, f64) {
+        let mut width = natural_width_mm;
+        let mut height = natural_height_mm;
+        if let Some(scale) = self.scale {
+            width *= scale;
+            height *= scale;
+        }
+        let target = match (self.width_mm, self.height_mm) {
+            (Some(target_width), Some(target_height)) => {
+                (target_width / width).min(target_height / height)
+            }
+            (Some(target_width), None) => target_width / width,
+            (None, Some(target_height)) => target_height / height,
+            (None, None) => 1.0,
+        };
+        width *= target;
+        height *= target;
+        let fit = (max_width_mm / width)
+            .min(max_height_mm / height)
+            .min(1.0);
+        (width * fit, height * fit)
+    }
 }
 
 /// Раскрывает и разбирает источник с общей для проекта таблицей команд.
 ///
 /// Новые объявления остаются в таблице для последующих файлов. Ошибки
 /// блочного разбора привязываются к началу соответствующего блока.
-pub fn parse_file(path: &Path, definitions: &mut Definitions) -> Result<Vec<Located>> {
+pub fn parse_file(
+    path: &Path,
+    definitions: &mut Definitions,
+    typography: &Typography,
+) -> Result<Vec<Located>> {
     let lines = definitions.expand_source(path)?;
     let mut parser = Parser {
         lines: &lines,
         current: 0,
         blocks: Vec::new(),
+        typography,
     };
     while parser.current < parser.lines.len() {
         let line = parser.lines[parser.current].number;
@@ -106,9 +278,20 @@ struct Parser<'a> {
     lines: &'a [SourceLine],
     current: usize,
     blocks: Vec<Located>,
+    typography: &'a Typography,
 }
 
 impl Parser<'_> {
+    /// Применяет типографские правила к встроенным узлам одного абзаца.
+    pub(super) fn transform_inlines(&self, nodes: &mut [Inline]) {
+        typography::transform_inlines(self.typography, nodes);
+    }
+
+    /// Применяет типографские правила к простой строке заголовка или метки.
+    pub(super) fn transform_text(&self, text: &str) -> String {
+        typography::transform_text(self.typography, text)
+    }
+
     /// Продвигает курсор на следующий блок или через пустую строку.
     ///
     /// Блочная команда распознаётся по началу строки. В остальных случаях
@@ -138,11 +321,29 @@ impl Parser<'_> {
                 require_empty(tail)?;
                 SourceBlock::Bibliography
             }
+            Some("appendix") => {
+                let mut tail = text;
+                control(&mut tail)?;
+                require_empty(tail)?;
+                SourceBlock::Appendix
+            }
+            Some("listoffigures" | "listoftables" | "listoflistings") => {
+                let kind = match command_name(text) {
+                    Some("listoffigures") => FloatKind::Figures,
+                    Some("listoftables") => FloatKind::Tables,
+                    _ => FloatKind::Listings,
+                };
+                let mut tail = text;
+                control(&mut tail)?;
+                require_empty(tail)?;
+                SourceBlock::ListOf { kind }
+            }
             Some("style") => {
                 let mut tail = text;
                 control(&mut tail)?;
                 let style = key(group(&mut tail)?)?.to_owned();
-                let text = parse_inline(group(&mut tail)?, true, 0)?;
+                let mut text = parse_inline(group(&mut tail)?, true, 0)?;
+                self.transform_inlines(&mut text);
                 require_empty(tail)?;
                 SourceBlock::Paragraph {
                     text,
@@ -156,20 +357,40 @@ impl Parser<'_> {
                 if path.as_os_str().is_empty() {
                     return Err("у рисунка отсутствует путь к файлу".into());
                 }
-                let caption = parse_inline(group(&mut tail)?, false, 0)?;
-                let label = key(group(&mut tail)?)?.to_owned();
+                let (caption, caption_label) = self.caption(group(&mut tail)?)?;
+                let raw_label = optional_group(&mut tail)?;
+                let label = resolve_label(caption_label, raw_label, "рисунка")?;
+                let raw_options = optional_bracket(&mut tail)?;
                 require_empty(tail)?;
+                let options = parse_figure_options(raw_options)?;
                 SourceBlock::Figure {
                     path,
                     caption,
                     label,
+                    options,
                 }
+            }
+            Some("source") => {
+                let mut tail = text;
+                control(&mut tail)?;
+                let mut content = parse_inline(group(&mut tail)?, false, 0)?;
+                self.transform_inlines(&mut content);
+                if content.is_empty() {
+                    return Err("у источника отсутствует текст".into());
+                }
+                require_empty(tail)?;
+                SourceBlock::Source { text: content }
             }
             Some("begin") => {
                 let mut tail = text;
                 control(&mut tail)?;
                 match group(&mut tail)? {
                     "equation" => self.equation(tail)?,
+                    "align" => self.align(tail)?,
+                    "landscape" => {
+                        require_empty(tail)?;
+                        SourceBlock::Section { landscape: true }
+                    }
                     "table" => self.table(tail)?,
                     "code" => self.code(tail)?,
                     "itemize" => SourceBlock::List(self.list(ListKind::Itemize, tail)?),
@@ -178,7 +399,17 @@ impl Parser<'_> {
                 }
             }
             Some("item") => return Err(r"\item вне списка".into()),
-            Some("end") => return Err(r"\end вне окружения".into()),
+            Some("end") => {
+                let mut tail = text;
+                control(&mut tail)?;
+                let environment = group(&mut tail)?;
+                require_empty(tail)?;
+                if environment == "landscape" {
+                    SourceBlock::Section { landscape: false }
+                } else {
+                    return Err(r"\end вне окружения".into());
+                }
+            }
             _ => return self.paragraphs(text, line),
         };
         self.blocks.push(Located { line, kind });
@@ -202,7 +433,7 @@ impl Parser<'_> {
         if starred {
             tail = &tail[1..];
         }
-        let title = plain(group(&mut tail)?.trim())?;
+        let title = self.transform_text(&plain(group(&mut tail)?.trim())?);
         if title.is_empty() {
             return Err("у заголовка отсутствует текст".into());
         }
@@ -239,7 +470,8 @@ impl Parser<'_> {
             fragment.push_str(next_line);
             self.current += 1;
         }
-        for text in parse_paragraphs(&fragment)? {
+        for mut text in parse_paragraphs(&fragment)? {
+            self.transform_inlines(&mut text);
             self.blocks.push(Located {
                 line: line_number,
                 kind: SourceBlock::Paragraph { text, style: None },
@@ -261,8 +493,9 @@ impl Parser<'_> {
         if language.chars().any(char::is_control) {
             return Err("язык блока кода содержит управляющие символы".into());
         }
-        let caption = parse_inline(group(&mut tail)?, false, 0)?;
-        let label = key(group(&mut tail)?)?.to_owned();
+        let (caption, caption_label) = self.caption(group(&mut tail)?)?;
+        let raw_label = optional_group(&mut tail)?;
+        let label = resolve_label(caption_label, raw_label, "блока кода")?;
         require_empty(tail)?;
         let mut code_lines = Vec::new();
         for line in &self.lines[self.current..] {
@@ -302,15 +535,45 @@ impl Parser<'_> {
         Err("не закрыто окружение equation".into())
     }
 
+    /// Собирает многострочное окружение `align` и метки его строк.
+    ///
+    /// Строки соединяются пробелами, а разделители `\\` и `&` сохраняются
+    /// для математического парсера. Метки извлекаются по строкам в том же
+    /// порядке, чтобы модель назначила каждой строке отдельный номер.
+    fn align(&mut self, tail: &str) -> Result<SourceBlock> {
+        let mut expression = tail.trim().to_owned();
+        for line in &self.lines[self.current..] {
+            self.current += 1;
+            if !expression.is_empty() && !line.text.trim().is_empty() {
+                expression.push(' ');
+            }
+            if let Some((before, after)) = line.text.split_once(r"\end{align}") {
+                if !expression.is_empty() && !before.trim().is_empty() {
+                    expression.push(' ');
+                }
+                expression.push_str(before);
+                require_empty(after)?;
+                let (math, labels) = math::parse_align_environment(&expression)?;
+                return Ok(SourceBlock::Equation { math, labels });
+            }
+            expression.push_str(line.text.trim());
+        }
+        Err("не закрыто окружение align".into())
+    }
+
     /// Читает подпись, метку и прямоугольную таблицу, по одной строке на ряд.
     ///
     /// Первая непустая строка задаёт число ячеек. Пустые строки пропускаются,
     /// а конечная команда переноса ряда снимается до разбора ячеек.
     fn table(&mut self, mut tail: &str) -> Result<SourceBlock> {
-        let caption = parse_inline(group(&mut tail)?, false, 0)?;
-        let label = key(group(&mut tail)?)?.to_owned();
+        let (caption, caption_label) = self.caption(group(&mut tail)?)?;
+        let raw_label = optional_group(&mut tail)?;
+        let label = resolve_label(caption_label, raw_label, "таблицы")?;
+        let raw_options = optional_bracket(&mut tail)?;
         require_empty(tail)?;
+        let options = parse_table_options(raw_options)?;
         let mut rows: Vec<Vec<Cell>> = Vec::new();
+        let mut row_lines = Vec::new();
         for line in &self.lines[self.current..] {
             self.current += 1;
             let row = line.text.trim();
@@ -318,10 +581,14 @@ impl Parser<'_> {
                 if rows.is_empty() {
                     return Err("у таблицы нет строк".into());
                 }
+                validate_table_grid(&rows).map_err(|error| {
+                    format!("строка {}: {error}", row_lines.last().copied().unwrap_or(line.number))
+                })?;
                 return Ok(SourceBlock::Table {
                     rows,
                     caption,
                     label,
+                    options,
                 });
             }
             if row.is_empty() {
@@ -330,18 +597,32 @@ impl Parser<'_> {
             let row = row.strip_suffix(r"\\").unwrap_or(row);
             let cells = split_cells(row)
                 .into_iter()
-                .map(|cell| parse_inline(cell.trim(), false, 0))
+                .map(|cell| self.parse_table_cell(cell.trim()))
                 .collect::<Result<Vec<_>>>()?;
-            if rows.first().is_some_and(|first| first.len() != cells.len()) {
-                return Err(format!(
-                    "строка {}: в строках таблицы разное число ячеек",
-                    line.number
-                )
-                .into());
-            }
             rows.push(cells);
+            row_lines.push(line.number);
         }
         Err("не закрыто окружение table".into())
+    }
+
+    /// Разбирает подпись с возможной меткой `\label{...}` внутри текста.
+    fn caption(&self, raw: &str) -> Result<(Vec<Inline>, Option<String>)> {
+        let (cleaned, label) = split_caption_label(raw)?;
+        let mut nodes = parse_inline(&cleaned, false, 0)?;
+        self.transform_inlines(&mut nodes);
+        Ok((nodes, label))
+    }
+
+    /// Разбирает ячейку таблицы с необязательными объединениями.
+    fn parse_table_cell(&self, raw: &str) -> Result<Cell> {
+        let (colspan, rowspan, content) = cell_span_spec(raw)?;
+        let mut nodes = parse_inline(content.trim(), false, 0)?;
+        self.transform_inlines(&mut nodes);
+        Ok(Cell {
+            content: nodes,
+            colspan,
+            rowspan,
+        })
     }
 }
 
@@ -356,8 +637,345 @@ fn parse_equation(expression: &str) -> Result<SourceBlock> {
     };
     Ok(SourceBlock::Equation {
         math: math::parse(&math)?,
-        label,
+        labels: vec![label],
     })
+}
+
+/// Удаляет `\label{...}` из подписи и возвращает метку.
+fn split_caption_label(raw: &str) -> Result<(String, Option<String>)> {
+    let mut cleaned = String::new();
+    let mut rest = raw;
+    let mut label = None;
+    while let Some(position) = rest.find("\\label") {
+        let after_word = &rest[position + "\\label".len()..];
+        if after_word
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+        {
+            cleaned.push_str(&rest[..position + "\\label".len()]);
+            rest = after_word;
+            continue;
+        }
+        cleaned.push_str(&rest[..position]);
+        let mut tail = after_word;
+        let value = key(group(&mut tail).map_err(|error| format!("после \\label: {error}"))?)?;
+        if label.replace(value.to_owned()).is_some() {
+            return Err("в подписи допускается только одна метка".into());
+        }
+        rest = tail;
+    }
+    cleaned.push_str(rest);
+    Ok((cleaned, label))
+}
+
+/// Объединяет метку из подписи и отдельного аргумента, проверяя требования.
+fn resolve_label(
+    caption_label: Option<String>,
+    argument: Option<&str>,
+    kind: &str,
+) -> Result<String> {
+    let argument = argument.map(str::trim).filter(|value| !value.is_empty());
+    match (caption_label, argument) {
+        (Some(_), Some(_)) => {
+            Err(format!("у {kind} метка указана и в подписи, и отдельным аргументом").into())
+        }
+        (Some(label), None) => Ok(label),
+        (None, Some(label)) => Ok(key(label)?.to_owned()),
+        (None, None) => Err(format!("у {kind} отсутствует обязательная метка").into()),
+    }
+}
+
+/// Разбирает параметры объединения ячейки `\multicolumn` и `\multirow`.
+fn cell_span_spec(input: &str) -> Result<(usize, usize, &str)> {
+    let mut input = input.trim();
+    let mut colspan = 1;
+    let mut rowspan = 1;
+    loop {
+        if !input.starts_with('\\') {
+            break;
+        }
+        let mut cursor = input;
+        let name = control(&mut cursor)?;
+        let target = match name {
+            "multicolumn" => Some(&mut colspan),
+            "multirow" => Some(&mut rowspan),
+            _ => None,
+        };
+        let Some(target) = target else {
+            break;
+        };
+        if *target != 1 {
+            return Err(format!("команда \\{name} указана в ячейке повторно").into());
+        }
+        let span = group(&mut cursor)?.trim();
+        let span = span
+            .parse::<usize>()
+            .map_err(|_| format!("некорректное число объединяемых ячеек {span:?}"))?;
+        if span == 0 {
+            return Err("число объединяемых ячеек должно быть положительным".into());
+        }
+        let first = group(&mut cursor)?;
+        // Поддерживаются и краткая запись `{содержимое}`, и форма LaTeX с
+        // дополнительным аргументом выравнивания/ширины перед содержимым.
+        let content = if cursor.trim_start().starts_with('{') {
+            group(&mut cursor)?
+        } else {
+            first
+        };
+        require_empty(cursor)?;
+        *target = span;
+        input = content.trim();
+    }
+    Ok((colspan, rowspan, input))
+}
+
+/// Проверяет правильность сетки таблицы с учётом объединённых ячеек.
+///
+/// Возвращает общее число столбцов и для каждой строки начальный столбец
+/// каждой исходной ячейки. Пустая ячейка на месте вертикального объединения
+/// считается заполнителем и получает `None`: она допустима в записи LaTeX,
+/// но отдельной ячейкой таблицы не является.
+pub fn table_cell_positions(
+    rows: &[Vec<Cell>],
+) -> Result<(usize, Vec<Vec<Option<usize>>>)> {
+    let mut occupied = BTreeSet::new();
+    let mut positions = Vec::with_capacity(rows.len());
+    let mut columns = 0usize;
+    for (row_index, row) in rows.iter().enumerate() {
+        let mut starts = vec![None; row.len()];
+        let mut cell_index = 0usize;
+        let mut column = 0usize;
+        loop {
+            while occupied.contains(&(row_index, column)) {
+                if row.get(cell_index).is_some_and(is_table_placeholder) {
+                    cell_index += 1;
+                }
+                column += 1;
+            }
+            let Some(cell) = row.get(cell_index) else {
+                break;
+            };
+            let end_column = column + cell.colspan;
+            let end_row = row_index + cell.rowspan;
+            if end_row > rows.len() {
+                return Err("объединённая ячейка выходит за пределы таблицы".into());
+            }
+            for rr in row_index..end_row {
+                for cc in column..end_column {
+                    if occupied.contains(&(rr, cc)) {
+                        return Err("объединённые ячейки пересекаются".into());
+                    }
+                }
+            }
+            for rr in row_index..end_row {
+                for cc in column..end_column {
+                    occupied.insert((rr, cc));
+                }
+            }
+            starts[cell_index] = Some(column);
+            cell_index += 1;
+            columns = columns.max(end_column);
+            column = end_column;
+        }
+        positions.push(starts);
+    }
+    for row in 0..rows.len() {
+        for column in 0..columns {
+            if !occupied.contains(&(row, column)) {
+                return Err("ячейки не заполняют все столбцы таблицы".into());
+            }
+        }
+    }
+    Ok((columns, positions))
+}
+
+/// Проверяет, является ли ячейка пустым заполнителем места объединения.
+fn is_table_placeholder(cell: &Cell) -> bool {
+    cell.content.is_empty() && cell.colspan == 1 && cell.rowspan == 1
+}
+
+/// Проверяет корректность сетки таблицы и возвращает число столбцов.
+fn validate_table_grid(rows: &[Vec<Cell>]) -> Result<usize> {
+    table_cell_positions(rows).map(|(columns, _)| columns)
+}
+
+/// Разбирает параметры таблицы `widths=...` и `align=...`.
+fn parse_table_options(raw: Option<&str>) -> Result<TableOptions> {
+    let Some(raw) = raw else {
+        return Ok(TableOptions::default());
+    };
+    if raw.trim().is_empty() {
+        return Err("пустые параметры таблицы".into());
+    }
+    let mut options = TableOptions::default();
+    for item in raw.split(';') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (name, value) = item
+            .split_once('=')
+            .ok_or_else(|| format!("параметр таблицы {item:?} должен иметь вид имя=значение"))?;
+        match name.trim() {
+            "widths" => {
+                if options.widths.is_some() {
+                    return Err("параметр таблицы widths указан повторно".into());
+                }
+                let mut widths = Vec::new();
+                for part in value.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        return Err("пустая ширина столбца таблицы".into());
+                    }
+                    if part.eq_ignore_ascii_case("auto") {
+                        widths.push(ColumnWidth::Weight(1.0));
+                    } else if ["mm", "cm", "pt", "in"]
+                        .iter()
+                        .any(|suffix| part.to_ascii_lowercase().ends_with(suffix))
+                    {
+                        let width = parse_length_mm(part, "столбца")?;
+                        widths.push(ColumnWidth::FixedMm(width));
+                    } else {
+                        let weight = part
+                            .parse::<f64>()
+                            .map_err(|_| format!("некорректная ширина столбца {part:?}"))?;
+                        if !weight.is_finite() || weight <= 0.0 {
+                            return Err(
+                                "вес ширины столбца должен быть положительным конечным числом"
+                                    .into(),
+                            );
+                        }
+                        widths.push(ColumnWidth::Weight(weight));
+                    }
+                }
+                options.widths = Some(widths);
+            }
+            "align" => {
+                if options.align.is_some() {
+                    return Err("параметр таблицы align указан повторно".into());
+                }
+                let mut align = Vec::new();
+                for part in value.split(',') {
+                    align.push(match part.trim() {
+                        "left" => Align::Left,
+                        "center" => Align::Center,
+                        "right" => Align::Right,
+                        other => {
+                            return Err(format!(
+                                "выравнивание столбца таблицы {other:?} должно быть left, center или right"
+                            )
+                            .into());
+                        }
+                    });
+                }
+                options.align = Some(align);
+            }
+            other => return Err(format!("неизвестный параметр таблицы {other:?}").into()),
+        }
+    }
+    Ok(options)
+}
+
+/// Считывает необязательный аргумент в фигурных скобках из остатка строки.
+fn optional_group<'a>(input: &mut &'a str) -> Result<Option<&'a str>> {
+    if input.trim_start().starts_with('{') {
+        group(input).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Считывает необязательный аргумент в квадратных скобках из остатка строки.
+fn optional_bracket<'a>(input: &mut &'a str) -> Result<Option<&'a str>> {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('[') {
+        return Ok(None);
+    }
+    let tail = &trimmed[1..];
+    let end = tail.find(']').ok_or("не закрыта квадратная скобка")?;
+    let content = &tail[..end];
+    *input = &tail[end + 1..];
+    Ok(Some(content))
+}
+
+/// Разбирает параметры рисунка `width`, `height` и `scale`.
+fn parse_figure_options(raw: Option<&str>) -> Result<FigureOptions> {
+    let Some(raw) = raw else {
+        return Ok(FigureOptions::default());
+    };
+    if raw.trim().is_empty() {
+        return Err("пустые параметры рисунка".into());
+    }
+    let mut options = FigureOptions::default();
+    for item in raw.split(';').flat_map(|part| part.split(',')) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (name, value) = item
+            .split_once('=')
+            .ok_or_else(|| format!("параметр рисунка {item:?} должен иметь вид имя=значение"))?;
+        let name = name.trim();
+        let value = value.trim();
+        match name {
+            "width" => {
+                if options.width_mm.replace(parse_length_mm(value, "width")?).is_some() {
+                    return Err("параметр рисунка width указан повторно".into());
+                }
+            }
+            "height" => {
+                if options
+                    .height_mm
+                    .replace(parse_length_mm(value, "height")?)
+                    .is_some()
+                {
+                    return Err("параметр рисунка height указан повторно".into());
+                }
+            }
+            "scale" => {
+                let scale = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("некорректный масштаб рисунка {value:?}"))?;
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err("scale рисунка должен быть положительным конечным числом".into());
+                }
+                if options.scale.replace(scale).is_some() {
+                    return Err("параметр рисунка scale указан повторно".into());
+                }
+            }
+            other => return Err(format!("неизвестный параметр рисунка {other:?}").into()),
+        }
+    }
+    if options.scale.is_some() && (options.width_mm.is_some() || options.height_mm.is_some()) {
+        return Err("параметр scale нельзя сочетать с width или height".into());
+    }
+    Ok(options)
+}
+
+/// Переводит размер в миллиметры, поддерживая суффиксы mm, cm, pt и in.
+fn parse_length_mm(value: &str, name: &str) -> Result<f64> {
+    let lower = value.trim().to_ascii_lowercase();
+    let (number, factor) = if let Some(number) = lower.strip_suffix("mm") {
+        (number, 1.0)
+    } else if let Some(number) = lower.strip_suffix("cm") {
+        (number, 10.0)
+    } else if let Some(number) = lower.strip_suffix("pt") {
+        (number, 25.4 / 72.0)
+    } else if let Some(number) = lower.strip_suffix("in") {
+        (number, 25.4)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    let number = number
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("некорректный размер {name} рисунка {value:?}"))?;
+    let result = number * factor;
+    if !result.is_finite() || result <= 0.0 {
+        return Err(format!("размер {name} рисунка должен быть положительным").into());
+    }
+    Ok(result)
 }
 
 /// Проверяет, что после заголовка находится только необязательная метка.
@@ -427,6 +1045,11 @@ fn is_block_command(name: &str) -> bool {
             | "newpage"
             | "printbibliography"
             | "figure"
+            | "source"
+            | "appendix"
+            | "listoffigures"
+            | "listoftables"
+            | "listoflistings"
             | "style"
     )
 }
@@ -440,6 +1063,8 @@ fn is_builtin_command(name: &str) -> bool {
                 | "textit"
                 | "emph"
                 | "ref"
+                | "pageref"
+                | "autoref"
                 | "cite"
                 | "footnote"
                 | "par"
@@ -502,6 +1127,7 @@ fn parse_span(
         if input.starts_with('\\') {
             let name = control(input)?;
             if let Some(literal) = escaped_character(name) {
+                text.push(PROTECTED);
                 text.push(literal);
                 continue;
             }
@@ -510,6 +1136,25 @@ fn parse_span(
                 break;
             }
             flush_text(&mut text, &mut items);
+            if name == "cite" {
+                let pages = match optional_bracket(input)? {
+                    Some(value) => {
+                        let value = value.trim();
+                        if value.is_empty() {
+                            return Err("пустой аргумент страниц в \\cite".into());
+                        }
+                        Some(value.to_owned())
+                    }
+                    None => None,
+                };
+                let keys = group(input)
+                    .map_err(|error| format!("после \\cite: {error}"))?
+                    .split(',')
+                    .map(|item| key(item.trim()).map(str::to_owned))
+                    .collect::<Result<_>>()?;
+                items.push(Inline::Cite { keys, pages });
+                continue;
+            }
             let mut argument = || group(input).map_err(|error| format!("после \\{name}: {error}"));
             let node = match name {
                 "newline" => {
@@ -521,12 +1166,8 @@ fn parse_span(
                 "textbf" => Inline::Bold(parse_inline(argument()?, notes, depth + 1)?),
                 "emph" | "textit" => Inline::Italic(parse_inline(argument()?, notes, depth + 1)?),
                 "ref" => Inline::Reference(key(argument()?)?.to_owned()),
-                "cite" => Inline::Cite(
-                    argument()?
-                        .split(',')
-                        .map(|item| key(item.trim()).map(str::to_owned))
-                        .collect::<Result<_>>()?,
-                ),
+                "pageref" => Inline::PageReference(key(argument()?)?.to_owned()),
+                "autoref" => Inline::AutoReference(key(argument()?)?.to_owned()),
                 "footnote" if notes => {
                     let content = parse_inline(argument()?, false, depth + 1)?;
                     if content.is_empty() {
@@ -557,7 +1198,7 @@ fn parse_span(
 fn escaped_character(name: &str) -> Option<char> {
     let mut chars = name.chars();
     let first = chars.next()?;
-    (chars.next().is_none() && r"%$&#_{}~\ ".contains(first)).then_some(first)
+    (chars.next().is_none() && "%$&#_{}~\\ -\"".contains(first)).then_some(first)
 }
 
 /// Разбирает заголовок или метку пункта как текст с экранированием.
@@ -566,7 +1207,9 @@ fn plain(mut input: &str) -> Result<String> {
     while let Some(ch) = input.chars().next() {
         if ch == '\\' {
             let name = control(&mut input)?;
-            output.push(escaped_character(name).ok_or("в заголовке требуется обычный текст")?);
+            let literal = escaped_character(name).ok_or("в заголовке требуется обычный текст")?;
+            output.push(PROTECTED);
+            output.push(literal);
         } else {
             output.push(if ch == '~' { '\u{a0}' } else { ch });
             input = &input[ch.len_utf8()..];

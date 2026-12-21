@@ -1,0 +1,21 @@
+enabled: true
+blocks:
+  - style: title_org
+    text: |
+      МИНОБРНАУКИ РОССИИ
+      «Государственный университет»
+  - spacer_mm: 24
+  - style: title_theme
+    text: |
+      ДОКЛАД
+      Тема: Название доклада
+  - spacer_mm: 30
+  - style: title_author
+    text: |
+      Докладчик: И. И. Иванов
+      Группа: ____
+  - spacer_mm: 40
+  - style: title_city
+    text: |
+      Москва
+      2026

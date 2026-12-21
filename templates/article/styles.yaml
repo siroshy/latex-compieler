@@ -1,0 +1,5 @@
+abstract:
+  size_pt: 11
+  line_spacing: 1.15
+  first_line_mm: 0
+  align: justify

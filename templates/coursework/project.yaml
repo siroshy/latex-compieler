@@ -1,0 +1,29 @@
+title: Курсовая работа
+title_page: title_page.yaml
+page:
+  format: a4
+  margins_mm:
+    top: 20
+    right: 15
+    bottom: 20
+    left: 30
+  number_pages: true
+  chapters_on_new_page: true
+contents:
+  enabled: true
+  depth: 3
+styles:
+  math_font: DejaVu Math TeX Gyre
+  body:
+    font: Liberation Serif
+    size_pt: 14
+    line_spacing: 1.5
+  table:
+    size_pt: 12
+style_files:
+  - styles.yaml
+bibliography: references.yaml
+files:
+  - path: chapters/introduction.tex
+  - path: chapters/main.tex
+  - path: chapters/conclusion.tex

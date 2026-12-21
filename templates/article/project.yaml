@@ -1,0 +1,27 @@
+title: Название статьи
+page:
+  format: a4
+  margins_mm:
+    top: 20
+    right: 15
+    bottom: 20
+    left: 30
+  number_pages: true
+  chapters_on_new_page: false
+contents:
+  enabled: false
+  depth: 2
+styles:
+  math_font: DejaVu Math TeX Gyre
+  body:
+    font: Liberation Serif
+    size_pt: 12
+    line_spacing: 1.15
+  headings:
+    1:
+      size_pt: 13
+style_files:
+  - styles.yaml
+bibliography: references.yaml
+files:
+  - path: article.tex
