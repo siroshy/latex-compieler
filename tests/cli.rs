@@ -1594,6 +1594,74 @@ $\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}$.
     }
 }
 
+#[test]
+fn exports_sized_svg_figure_and_reports_invalid_options() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-svg-figure-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        "title: Рисунки\nfiles:\n  - path: text.tex\n",
+    )
+    .unwrap();
+    fs::write(
+        output.join("diagram.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#336699"/></svg>"##,
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        "\\figure{diagram.svg}{Схема}{fig:diagram}[width=80mm]\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+
+    for (text, expected) in [
+        (
+            "\\figure{diagram.svg}{Схема}{fig:diagram}[unknown=1]\n",
+            "неизвестный параметр рисунка",
+        ),
+        (
+            "\\figure{diagram.svg}{Схема}{fig:diagram}[width=10mm, scale=2]\n",
+            "scale нельзя сочетать",
+        ),
+    ] {
+        fs::write(output.join("text.tex"), text).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+    let docx = docx.unwrap();
+    let body = document_xml(&docx);
+    assert!(body.contains("Схема"));
+    // 80 × 40 мм в единицах DrawingML: 1 мм = 36000 EMU.
+    assert!(body.contains(r#"<wp:extent cx="2880000" cy="1440000"/>"#));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    assert!(archive.by_name("word/media/image1.png").is_ok());
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
