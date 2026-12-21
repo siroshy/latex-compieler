@@ -152,7 +152,9 @@ fn transform_nodes(typographer: &mut Typographer<'_>, nodes: &mut [Inline]) {
             }
             Inline::LineBreak
             | Inline::Reference(_)
-            | Inline::Cite(_)
+            | Inline::PageReference(_)
+            | Inline::AutoReference(_)
+            | Inline::Cite { .. }
             | Inline::Math(_) => {}
         }
     }

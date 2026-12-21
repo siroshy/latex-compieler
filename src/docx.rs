@@ -11,9 +11,12 @@ use self::lists::ListNumbering;
 use crate::Result;
 use crate::code::{Color, Token};
 use crate::config::{Align, PageNumberStyle, Style, pt};
-use crate::markup::{Cell, Inline, table_cell_positions};
+use crate::markup::{Cell, FloatKind, Inline, table_cell_positions};
 use crate::math::{Math, MatrixKind};
-use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
+use crate::model::{
+    BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind, list_entry_text,
+    list_of_title,
+};
 use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
 use image::ImageFormat;
 use std::collections::BTreeMap;
@@ -236,6 +239,10 @@ impl Word<'_> {
             match &block.kind {
                 BlockKind::PageBreak => new_page = true,
                 BlockKind::Section { .. } | BlockKind::Appendix => {}
+                BlockKind::ListOf { kind } => {
+                    self.list_of(&mut out, *kind, new_page);
+                    new_page = false;
+                }
                 BlockKind::Heading(heading) => {
                     let chapter = (heading.structural
                         || (heading.level == 1 && doc.project.page.chapters_on_new_page))
@@ -507,6 +514,61 @@ impl Word<'_> {
         paragraph(out, "TocEnd", false, None, FIELD_END);
     }
 
+    /// Выводит список рисунков, таблиц или листингов с кэшированными страницами.
+    fn list_of(&mut self, out: &mut String, kind: FloatKind, new_page: bool) {
+        paragraph(
+            out,
+            "StructuralHeading",
+            new_page,
+            None,
+            &run(list_of_title(kind), ""),
+        );
+        let tabs = format!(
+            r#"<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="{}"/></w:tabs>"#,
+            twips(self.page_width)
+        );
+        let entries = self
+            .document
+            .blocks
+            .iter()
+            .filter_map(|block| match (&block.kind, kind) {
+                (
+                    BlockKind::Figure {
+                        caption, target, ..
+                    },
+                    FloatKind::Figures,
+                ) => Some((
+                    list_entry_text("Рисунок", caption, target),
+                    target.bookmark(),
+                )),
+                (
+                    BlockKind::Table {
+                        caption, target, ..
+                    },
+                    FloatKind::Tables,
+                ) => Some((
+                    list_entry_text("Таблица", caption, target),
+                    target.bookmark(),
+                )),
+                (
+                    BlockKind::Code {
+                        caption, target, ..
+                    },
+                    FloatKind::Listings,
+                ) => Some((
+                    list_entry_text("Листинг", caption, target),
+                    target.bookmark(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (title, bookmark) in entries {
+            let text = hyperlink(&bookmark, &run(&title, ""));
+            let page = self.page_numbers.get(&bookmark).copied().unwrap_or(1);
+            toc_entry(out, 1, "", &text, page, &tabs);
+        }
+    }
+
     /// Выводит блок кода таблицей из колонки номеров и колонки токенов.
     ///
     /// Каждая логическая строка становится отдельным рядом, поэтому перенос
@@ -753,17 +815,39 @@ impl Word<'_> {
                         formatting,
                     ));
                 }
-                Inline::Cite(keys) => {
+                Inline::PageReference(key) => {
+                    let target = &self.document.references[key];
+                    let page = self
+                        .page_numbers
+                        .get(&target.bookmark())
+                        .map(usize::to_string)
+                        .unwrap_or_else(|| "1".to_owned());
+                    out.push_str(&field(
+                        &format!(r"PAGEREF {} \h", target.bookmark()),
+                        &page,
+                        formatting,
+                    ));
+                }
+                Inline::AutoReference(key) => {
+                    let target = &self.document.references[key];
+                    out.push_str(&hyperlink(
+                        &target.bookmark(),
+                        &run(&target.autoref_text(), formatting),
+                    ));
+                }
+                Inline::Cite { keys, pages } => {
                     out.push_str(&run("[", formatting));
-                    for (index, key) in keys.iter().enumerate() {
+                    for (index, part) in self.document.citation_parts(keys).iter().enumerate() {
                         if index != 0 {
                             out.push_str(&run(", ", formatting));
                         }
-                        let number = self.document.citations[key];
                         out.push_str(&hyperlink(
-                            &format!("Source{number}"),
-                            &run(&number.to_string(), formatting),
+                            &format!("Source{}", part.number),
+                            &run(&part.text, formatting),
                         ));
+                    }
+                    if let Some(pages) = pages {
+                        out.push_str(&run(&format!(", с. {pages}"), formatting));
                     }
                     out.push_str(&run("]", formatting));
                 }

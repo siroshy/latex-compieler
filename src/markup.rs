@@ -31,7 +31,12 @@ pub enum Inline {
     Bold(Vec<Inline>),
     Italic(Vec<Inline>),
     Reference(String),
-    Cite(Vec<String>),
+    PageReference(String),
+    AutoReference(String),
+    Cite {
+        keys: Vec<String>,
+        pages: Option<String>,
+    },
     Math(Math),
     Footnote(Vec<Inline>, usize),
 }
@@ -183,9 +188,20 @@ pub enum SourceBlock {
     Section {
         landscape: bool,
     },
+    ListOf {
+        kind: FloatKind,
+    },
     Appendix,
     Bibliography,
     PageBreak,
+}
+
+/// Вид списка объектов документа.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatKind {
+    Figures,
+    Tables,
+    Listings,
 }
 
 /// Параметры размера рисунка из необязательного аргумента `[width=80mm]`.
@@ -310,6 +326,17 @@ impl Parser<'_> {
                 control(&mut tail)?;
                 require_empty(tail)?;
                 SourceBlock::Appendix
+            }
+            Some("listoffigures" | "listoftables" | "listoflistings") => {
+                let kind = match command_name(text) {
+                    Some("listoffigures") => FloatKind::Figures,
+                    Some("listoftables") => FloatKind::Tables,
+                    _ => FloatKind::Listings,
+                };
+                let mut tail = text;
+                control(&mut tail)?;
+                require_empty(tail)?;
+                SourceBlock::ListOf { kind }
             }
             Some("style") => {
                 let mut tail = text;
@@ -1020,6 +1047,9 @@ fn is_block_command(name: &str) -> bool {
             | "figure"
             | "source"
             | "appendix"
+            | "listoffigures"
+            | "listoftables"
+            | "listoflistings"
             | "style"
     )
 }
@@ -1033,6 +1063,8 @@ fn is_builtin_command(name: &str) -> bool {
                 | "textit"
                 | "emph"
                 | "ref"
+                | "pageref"
+                | "autoref"
                 | "cite"
                 | "footnote"
                 | "par"
@@ -1104,6 +1136,25 @@ fn parse_span(
                 break;
             }
             flush_text(&mut text, &mut items);
+            if name == "cite" {
+                let pages = match optional_bracket(input)? {
+                    Some(value) => {
+                        let value = value.trim();
+                        if value.is_empty() {
+                            return Err("пустой аргумент страниц в \\cite".into());
+                        }
+                        Some(value.to_owned())
+                    }
+                    None => None,
+                };
+                let keys = group(input)
+                    .map_err(|error| format!("после \\cite: {error}"))?
+                    .split(',')
+                    .map(|item| key(item.trim()).map(str::to_owned))
+                    .collect::<Result<_>>()?;
+                items.push(Inline::Cite { keys, pages });
+                continue;
+            }
             let mut argument = || group(input).map_err(|error| format!("после \\{name}: {error}"));
             let node = match name {
                 "newline" => {
@@ -1115,12 +1166,8 @@ fn parse_span(
                 "textbf" => Inline::Bold(parse_inline(argument()?, notes, depth + 1)?),
                 "emph" | "textit" => Inline::Italic(parse_inline(argument()?, notes, depth + 1)?),
                 "ref" => Inline::Reference(key(argument()?)?.to_owned()),
-                "cite" => Inline::Cite(
-                    argument()?
-                        .split(',')
-                        .map(|item| key(item.trim()).map(str::to_owned))
-                        .collect::<Result<_>>()?,
-                ),
+                "pageref" => Inline::PageReference(key(argument()?)?.to_owned()),
+                "autoref" => Inline::AutoReference(key(argument()?)?.to_owned()),
                 "footnote" if notes => {
                     let content = parse_inline(argument()?, false, depth + 1)?;
                     if content.is_empty() {

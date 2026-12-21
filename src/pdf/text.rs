@@ -13,6 +13,7 @@ use crate::math::{Math, MatrixKind};
 use crate::model::Document;
 use cairo::Context;
 use pangocairo::{functions, pango};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Разделитель строки Unicode, сохраняющий абзац для Pango.
@@ -113,6 +114,7 @@ impl Text<'_> {
 pub struct Typesetter<'a> {
     pub context: &'a Context,
     pub document: &'a Document,
+    pub pages: &'a BTreeMap<String, usize>,
 }
 
 impl Typesetter<'_> {
@@ -262,14 +264,30 @@ impl Typesetter<'_> {
                     let target = &self.document.references[key];
                     text.link(&target.value, target.bookmark());
                 }
-                Inline::Cite(keys) => {
+                Inline::PageReference(key) => {
+                    let target = &self.document.references[key];
+                    let value = self
+                        .pages
+                        .get(&target.bookmark())
+                        .map(usize::to_string)
+                        .unwrap_or_else(|| "?".to_owned());
+                    text.link(&value, target.bookmark());
+                }
+                Inline::AutoReference(key) => {
+                    let target = &self.document.references[key];
+                    text.link(&target.autoref_text(), target.bookmark());
+                }
+                Inline::Cite { keys, pages } => {
                     text.push("[");
-                    for (index, key) in keys.iter().enumerate() {
+                    for (index, part) in self.document.citation_parts(keys).iter().enumerate() {
                         if index > 0 {
                             text.push(", ");
                         }
-                        let number = self.document.citations[key];
-                        text.link(&number.to_string(), format!("Source{number}"));
+                        text.link(&part.text, format!("Source{}", part.number));
+                    }
+                    if let Some(pages) = pages {
+                        text.push(", с. ");
+                        text.push(pages);
                     }
                     text.push("]");
                 }

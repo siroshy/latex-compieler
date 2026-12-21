@@ -10,7 +10,7 @@ mod bibliography;
 use crate::Result;
 use crate::code::Token;
 use crate::config::{EquationNumbering, Project, ResolvedStyles};
-use crate::markup::{self, Cell, Inline, List, ListEntry, SourceBlock};
+use crate::markup::{self, Cell, FloatKind, Inline, List, ListEntry, SourceBlock};
 use crate::math::{Math, MatrixKind};
 use image::{DynamicImage, ImageFormat};
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +77,9 @@ pub enum BlockKind {
     Section {
         landscape: bool,
     },
+    ListOf {
+        kind: FloatKind,
+    },
     Appendix,
     Bibliography,
     PageBreak,
@@ -120,6 +123,69 @@ impl Target {
     pub fn bookmark(&self) -> String {
         format!("Target{}", self.id)
     }
+
+    /// Формирует подпись для `\autoref` по виду цели и её номеру.
+    pub fn autoref_text(&self) -> String {
+        let word = match self.kind {
+            TargetKind::Figure => "рисунок",
+            TargetKind::Table => "таблица",
+            TargetKind::Equation => "формула",
+            TargetKind::Listing => "листинг",
+            TargetKind::NumberedHeading | TargetKind::Heading => "раздел",
+            TargetKind::AppendixHeading => "приложение",
+        };
+        if self.kind == TargetKind::Heading {
+            format!("{word} «{}»", self.value)
+        } else {
+            format!("{word} {}", self.value)
+        }
+    }
+}
+
+/// Часть номера цитирования с диапазоном или отдельным источником.
+pub struct CitationPart {
+    pub text: String,
+    pub number: usize,
+}
+
+/// Заголовок списка объектов по виду.
+pub fn list_of_title(kind: FloatKind) -> &'static str {
+    match kind {
+        FloatKind::Figures => "СПИСОК РИСУНКОВ",
+        FloatKind::Tables => "СПИСОК ТАБЛИЦ",
+        FloatKind::Listings => "СПИСОК ЛИСТИНГОВ",
+    }
+}
+
+/// Формирует строку списка объектов с подписью и номером цели.
+pub fn list_entry_text(label: &str, caption: &[Inline], target: &Target) -> String {
+    let caption = inline_plain_text(caption);
+    if caption.trim().is_empty() {
+        format!("{label} {}", target.value)
+    } else {
+        format!("{label} {} — {}", target.value, caption)
+    }
+}
+
+/// Преобразует встроенные узлы подписи в простой текст для списков.
+pub fn inline_plain_text(nodes: &[Inline]) -> String {
+    let mut result = String::new();
+    for node in nodes {
+        match node {
+            Inline::Text(text) => result.push_str(text),
+            Inline::LineBreak => result.push(' '),
+            Inline::Bold(children) | Inline::Italic(children) => {
+                result.push_str(&inline_plain_text(children));
+            }
+            Inline::Reference(_) | Inline::PageReference(_) | Inline::AutoReference(_) => {
+                result.push('…');
+            }
+            Inline::Cite { .. } => result.push_str("[…]"),
+            Inline::Math(_) => result.push('…'),
+            Inline::Footnote(_, number) => result.push_str(&number.to_string()),
+        }
+    }
+    result
 }
 
 /// Библиографическое описание с номером, назначенным при сборке.
@@ -235,6 +301,45 @@ impl Document {
             BlockKind::Heading(heading) => Some(heading),
             _ => None,
         })
+    }
+
+    /// Формирует части цитирования, сворачивая подряд идущие номера в диапазоны.
+    ///
+    /// Номера сортируются по возрастанию; последовательность из трёх и более
+    /// номеров превращается в диапазон `1–3`, остальные перечисляются через
+    /// запятую. Диапазон ссылается на первый источник последовательности.
+    pub fn citation_parts(&self, keys: &[String]) -> Vec<CitationPart> {
+        let mut numbers = keys
+            .iter()
+            .filter_map(|key| self.citations.get(key).copied())
+            .collect::<Vec<_>>();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut parts = Vec::new();
+        let mut index = 0usize;
+        while index < numbers.len() {
+            let start = numbers[index];
+            let mut end = start;
+            while index + 1 < numbers.len() && numbers[index + 1] == end + 1 {
+                index += 1;
+                end = numbers[index];
+            }
+            if end - start >= 2 {
+                parts.push(CitationPart {
+                    text: format!("{start}–{end}"),
+                    number: start,
+                });
+            } else {
+                for number in start..=end {
+                    parts.push(CitationPart {
+                        text: number.to_string(),
+                        number,
+                    });
+                }
+            }
+            index += 1;
+        }
+        parts
     }
 }
 
@@ -450,6 +555,7 @@ impl Assembly {
             SourceBlock::List(list) => BlockKind::List(list),
             SourceBlock::Source { text } => BlockKind::Source { text },
             SourceBlock::Section { landscape } => BlockKind::Section { landscape },
+            SourceBlock::ListOf { kind } => BlockKind::ListOf { kind },
             SourceBlock::Appendix => {
                 self.appendix = true;
                 self.sections.fill(0);
@@ -593,7 +699,7 @@ impl Validation<'_> {
         match block {
             BlockKind::Paragraph { text, .. } | BlockKind::Source { text } => self.inlines(text)?,
             BlockKind::List(list) => self.list(list)?,
-            BlockKind::Section { .. } | BlockKind::Appendix => {}
+            BlockKind::Section { .. } | BlockKind::ListOf { .. } | BlockKind::Appendix => {}
             BlockKind::Figure { caption, .. } => self.inlines(caption)?,
             BlockKind::Table { rows, caption, .. } => {
                 self.inlines(caption)?;
@@ -645,12 +751,14 @@ impl Validation<'_> {
                     *number = self.footnotes;
                     self.inlines(children)?;
                 }
-                Inline::Reference(key) => {
+                Inline::Reference(key)
+                | Inline::PageReference(key)
+                | Inline::AutoReference(key) => {
                     if !self.references.contains_key(key) {
                         return Err(format!("ссылка на неизвестную метку {key:?}").into());
                     }
                 }
-                Inline::Cite(keys) => {
+                Inline::Cite { keys, .. } => {
                     let mut unique = BTreeSet::new();
                     keys.retain(|key| unique.insert(key.clone()));
                     for key in keys {

@@ -11,9 +11,12 @@ mod text;
 use crate::Result;
 use crate::code::Token;
 use crate::config::{Align, Style, pt};
-use crate::markup::{Cell, Inline, table_cell_positions};
+use crate::markup::{Cell, FloatKind, Inline, table_cell_positions};
 use crate::math::{Math, MatrixKind};
-use crate::model::{BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind};
+use crate::model::{
+    BIBLIOGRAPHY_TITLE, BlockKind, Document, Heading, Target, TargetKind, list_entry_text,
+    list_of_title,
+};
 use crate::title_page::{TitlePageBlock, TitlePageRow, TitlePageSignature};
 use cairo::{Context, Format, ImageSurface, PdfMetadata, PdfOutline, PdfSurface};
 use image::DynamicImage;
@@ -44,7 +47,8 @@ pub fn render(document: &Document) -> Result<Vec<u8>> {
         surface.set_metadata(PdfMetadata::ModDate, &date)?;
     }
     let context = Context::new(&surface)?;
-    let mut layout = Layout::new(document, &context);
+    let page_map = stable_page_map(document, &context)?;
+    let mut layout = Layout::new(document, &context, &page_map);
     layout.assemble()?;
     layout.draw(&surface)?;
     drop(layout);
@@ -67,22 +71,30 @@ pub fn page_numbers(document: &Document) -> Result<BTreeMap<String, usize>> {
     let (width, height) = document.project.page.format.dimensions_mm();
     let surface = PdfSurface::for_stream(pt(width), pt(height), Vec::<u8>::new())?;
     let context = Context::new(&surface)?;
-    let mut layout = Layout::new(document, &context);
-    layout.assemble()?;
-    let numbering = layout.page_numbering();
-    let mut result = BTreeMap::new();
-    for (name, page_index) in &layout.destinations {
-        let info = numbering
-            .get(page_index.saturating_sub(1))
-            .ok_or("цель ссылки указывает на несуществующую страницу")?;
-        let value = if info.number > 0 {
-            info.number
-        } else {
-            *page_index
-        };
-        result.insert(name.clone(), value);
+    stable_page_map(document, &context)
+}
+
+/// Повторяет вёрстку до стабилизации номеров страниц для `\pageref`.
+///
+/// Первый проход использует пустую карту и резервирует место под номер
+/// знаком вопроса; следующие проходы подставляют реальные номера, пока
+/// разбиение на страницы и сами цели ссылок не перестанут меняться.
+fn stable_page_map(
+    document: &Document,
+    context: &Context,
+) -> Result<BTreeMap<String, usize>> {
+    let mut page_map = BTreeMap::new();
+    for _ in 0..8 {
+        let mut trial = Layout::new(document, context, &page_map);
+        trial.assemble()?;
+        let next = trial.page_number_map()?;
+        drop(trial);
+        if next == page_map {
+            return Ok(page_map);
+        }
+        page_map = next;
     }
-    Ok(result)
+    Ok(page_map)
 }
 
 /// Назначение страницы для выбора стиля нумерации.
@@ -243,10 +255,18 @@ impl Page {
 
 impl<'a> Layout<'a> {
     /// Переводит геометрию из манифеста в пункты и создаёт первую страницу.
-    fn new(document: &'a Document, context: &'a Context) -> Self {
+    fn new(
+        document: &'a Document,
+        context: &'a Context,
+        page_map: &'a BTreeMap<String, usize>,
+    ) -> Self {
         let geometry = page_geometry(&document.project.page, false);
         Self {
-            text: Typesetter { context, document },
+            text: Typesetter {
+                context,
+                document,
+                pages: page_map,
+            },
             pages: vec![Page::new(geometry.clone(), PageRole::Main)],
             destinations: BTreeMap::new(),
             left: geometry.left,
@@ -629,6 +649,59 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Выводит список рисунков, таблиц или листингов с номерами страниц.
+    ///
+    /// Записи используют ту же отложенную подстановку номера страницы и
+    /// пунктирный заполнитель, что и оглавление, поэтому номера становятся
+    /// известны после завершения вёрстки.
+    fn list_of(&mut self, kind: FloatKind) -> Result<()> {
+        let doc = self.text.document;
+        let title = self.text.layout(
+            Text::plain(list_of_title(kind)),
+            &doc.styles.structural_heading,
+            self.width,
+        )?;
+        self.paragraph(title, None, 0.0)?;
+        let entries = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match (&block.kind, kind) {
+                (
+                    BlockKind::Figure {
+                        caption, target, ..
+                    },
+                    FloatKind::Figures,
+                ) => Some((
+                    list_entry_text("Рисунок", caption, target),
+                    target.bookmark(),
+                )),
+                (
+                    BlockKind::Table {
+                        caption, target, ..
+                    },
+                    FloatKind::Tables,
+                ) => Some((
+                    list_entry_text("Таблица", caption, target),
+                    target.bookmark(),
+                )),
+                (
+                    BlockKind::Code {
+                        caption, target, ..
+                    },
+                    FloatKind::Listings,
+                ) => Some((
+                    list_entry_text("Листинг", caption, target),
+                    target.bookmark(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (title, target) in entries {
+            self.contents_row(&title, target, 1)?;
+        }
+        Ok(())
+    }
+
     /// Вёрстает ссылку на заголовок, оставляя справа место для номера страницы.
     ///
     /// Длинная запись переносится, а позиция номера и начала пунктирного
@@ -673,6 +746,7 @@ impl<'a> Layout<'a> {
         match kind {
             BlockKind::PageBreak => self.new_page(),
             BlockKind::Section { landscape } => self.section(*landscape),
+            BlockKind::ListOf { kind } => self.list_of(*kind)?,
             BlockKind::Appendix => {}
             BlockKind::Heading(heading) => {
                 if heading.structural
@@ -1331,6 +1405,24 @@ impl<'a> Layout<'a> {
             let geometry = self.current_geometry();
             self.pages.push(Page::new(geometry, self.role));
         }
+    }
+
+    /// Сопоставляет цели ссылок с числовыми номерами их страниц.
+    fn page_number_map(&self) -> Result<BTreeMap<String, usize>> {
+        let numbering = self.page_numbering();
+        let mut result = BTreeMap::new();
+        for (name, page_index) in &self.destinations {
+            let info = numbering
+                .get(page_index.saturating_sub(1))
+                .ok_or("цель ссылки указывает на несуществующую страницу")?;
+            let value = if info.number > 0 {
+                info.number
+            } else {
+                *page_index
+            };
+            result.insert(name.clone(), value);
+        }
+        Ok(result)
     }
 
     /// Вычисляет отображаемые номера страниц по стилям разделов.
