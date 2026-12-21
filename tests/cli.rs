@@ -1662,6 +1662,109 @@ fn exports_sized_svg_figure_and_reports_invalid_options() {
     assert!(archive.by_name("word/media/image1.png").is_ok());
 }
 
+#[test]
+fn exports_tables_with_widths_alignment_merged_cells_and_source() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-tables-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("project.yaml"),
+        r#"title: Таблицы
+page:
+  format: a4
+files:
+  - path: text.tex
+"#,
+    )
+    .unwrap();
+    let mut long_table = String::from("\\begin{table}{Длинная таблица}{tab:long}\n");
+    for index in 0..60 {
+        long_table.push_str(&format!("Строка {index} & Значение {index} \\\\\n"));
+    }
+    long_table.push_str("\\end{table}\n");
+    fs::write(
+        output.join("text.tex"),
+        format!(
+            r"\section{{Таблицы}}
+Ссылка на таблицу~\ref{{tab:merged}}.
+
+\begin{{table}}{{Объединённая\label{{tab:merged}}}}[widths=30mm,1,2; align=left,center,right]
+\multicolumn{{2}}{{c}}{{Заголовок}} & Правая \\
+\multirow{{2}}{{*}}{{Левая}} & A & B \\
+ & C & D \\
+\end{{table}}
+\source{{Данные измерений}}
+
+{long_table}"
+        ),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "build"])
+        .output()
+        .unwrap();
+    let pdf = fs::read(output.join("build/project.pdf"));
+    let docx = fs::read(output.join("build/project.docx"));
+
+    for (text, expected) in [
+        (
+            "\\begin{table}{Таблица}{tab:bad}[widths=1,2,3]\nA & B \\\\\n\\end{table}\n",
+            "число ширин столбцов",
+        ),
+        (
+            "\\begin{table}{Таблица}{tab:bad}[align=left,center,right]\nA & B \\\\\n\\end{table}\n",
+            "число выравниваний столбцов",
+        ),
+        (
+            "\\begin{table}{Таблица}{tab:bad}\nA & B \\\\\nC \\\\\n\\end{table}\n",
+            "не заполняют все столбцы",
+        ),
+    ] {
+        fs::write(output.join("text.tex"), text).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+            .current_dir(&output)
+            .args(["check", "project.yaml"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "ожидалась ошибка {expected:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(expected),
+            "в ошибке {stderr:?} нет {expected:?}"
+        );
+    }
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(pdf.unwrap().starts_with(b"%PDF-"));
+
+    let body = document_xml(&docx.unwrap());
+    for fragment in [
+        "Объединённая",
+        "Заголовок",
+        "Правая",
+        "Левая",
+        "Источник: ",
+        "Данные измерений",
+        r#"<w:gridSpan w:val="2"/>"#,
+        r#"<w:vMerge w:val="restart"/>"#,
+        "<w:vMerge/>",
+        r#"<w:gridCol w:w="1701"/>"#,
+        r#"<w:gridCol w:w="5102"/>"#,
+        r#"<w:jc w:val="center"/>"#,
+        r#"<w:jc w:val="right"/>"#,
+        "REF Target",
+        "Строка 59",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+}
+
 fn document_xml(bytes: &[u8]) -> String {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut body = String::new();
