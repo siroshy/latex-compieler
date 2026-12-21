@@ -1158,7 +1158,7 @@ fn exports_nested_lists_with_separate_markers_and_indents() {
     for fragment in [
         "Первый уровень.",
         "Вложенный маркер.",
-        "Вложенный пункт с продолжением.",
+        "Вложенный пункт с\u{a0}продолжением.",
         "Второй абзац вложенного пункта.",
         "Третий уровень.",
         "Второй пункт верхнего уровня.",
@@ -1180,6 +1180,91 @@ fn exports_nested_lists_with_separate_markers_and_indents() {
     assert!(numbering.contains(r#"<w:lvlText w:val="%2."/>"#));
     assert!(numbering.contains(r#"<w:lvlText w:val="%3."/>"#));
     assert!(numbering.contains(r#"<w:lvlText w:val="-"/>"#));
+}
+
+#[test]
+fn applies_typography_only_to_text_nodes_and_honors_manifest_rules() {
+    let output =
+        std::env::temp_dir().join(format!("latex-compiler-typography-{}", std::process::id()));
+    fs::create_dir(&output).expect("временная папка для проекта");
+    fs::write(
+        output.join("code_style.yaml"),
+        "font: DejaVu Sans Mono\n",
+    )
+    .unwrap();
+    let manifest = |typography: &str| {
+        format!(
+            "title: Типографика\ncode_style: code_style.yaml\n{typography}files:\n  - path: text.tex\n"
+        )
+    };
+    fs::write(
+        output.join("project.yaml"),
+        manifest(""),
+    )
+    .unwrap();
+    fs::write(
+        output.join("text.tex"),
+        r#"\section{Заголовок --- "раздела"}
+Текст --- с "кавычками" в 5 кг и \"литерал\", формула $a--b$.
+
+\begin{code}{python}{"Подпись --- кода"}{lst:demo}
+line = "---"
+value = "в 5 кг"
+\end{code}
+"#,
+    )
+    .unwrap();
+    let enabled = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "enabled"])
+        .output()
+        .unwrap();
+    let enabled_docx = fs::read(output.join("enabled/project.docx"));
+
+    fs::write(
+        output.join("project.yaml"),
+        manifest("typography:\n  dashes: false\n  quotes: false\n  non_breaking_spaces: false\n"),
+    )
+    .unwrap();
+    let disabled = Command::new(env!("CARGO_BIN_EXE_latex-compiler"))
+        .current_dir(&output)
+        .args(["build", "project.yaml", "--out-dir", "disabled"])
+        .output()
+        .unwrap();
+    let disabled_docx = fs::read(output.join("disabled/project.docx"));
+    fs::remove_dir_all(&output).expect("удаление результатов теста");
+
+    assert!(
+        enabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    assert!(
+        disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+
+    let body = document_xml(&enabled_docx.unwrap());
+    for fragment in [
+        "Заголовок — «раздела»",
+        "Текст — с\u{a0}«кавычками» в\u{a0}5\u{a0}кг и\u{a0}&quot;литерал&quot;",
+        "«Подпись — кода»",
+        "&quot;---&quot;",
+        "&quot;в 5 кг&quot;",
+        ">−</m:t>",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
+
+    let body = document_xml(&disabled_docx.unwrap());
+    for fragment in [
+        "Заголовок --- &quot;раздела&quot;",
+        "Текст --- с &quot;кавычками&quot; в 5 кг и &quot;литерал&quot;",
+        "&quot;Подпись --- кода&quot;",
+    ] {
+        assert!(body.contains(fragment), "пропал фрагмент {fragment:?}");
+    }
 }
 
 fn document_xml(bytes: &[u8]) -> String {
