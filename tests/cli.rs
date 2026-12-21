@@ -1,5 +1,6 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::process::Stdio;
 use std::process::Command;
 
 #[test]
@@ -2082,6 +2083,139 @@ files:
     let stderr = String::from_utf8_lossy(&warned.stderr);
     assert!(stderr.contains("Предупреждение"), "{stderr}");
     assert!(stderr.contains("обновите поля"), "{stderr}");
+}
+
+#[test]
+fn removes_and_updates_templates_with_confirmation_and_protection() {
+    let root = std::env::temp_dir().join(format!(
+        "latex-compiler-template-manage-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let templates = root.join("user-templates");
+    let binary = env!("CARGO_BIN_EXE_latex-compiler");
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+
+    let list = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    assert!(templates.join("report/project.yaml").is_file());
+
+    let protected = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "remove", "report", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!protected.status.success());
+    assert!(
+        String::from_utf8_lossy(&protected.stderr).contains("защищён от удаления"),
+        "{}",
+        String::from_utf8_lossy(&protected.stderr)
+    );
+    assert!(templates.join("report/project.yaml").is_file());
+
+    let source = root.join("custom-source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("template.yaml"),
+        "name: my-template\ntitle: Мой шаблон\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("project.yaml"),
+        "title: Мой проект\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    fs::write(source.join("main.tex"), "Текст.\n").unwrap();
+    let install = Command::new(binary)
+        .current_dir(&source)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["install", "template"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let installed = templates.join("my-template");
+    assert!(installed.is_dir());
+
+    let mut cancelled = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "remove", "my-template"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    cancelled
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"n\n")
+        .unwrap();
+    let cancelled = cancelled.wait_with_output().unwrap();
+    assert!(!cancelled.status.success());
+    assert!(installed.is_dir());
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("отменено"));
+
+    let removed = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "remove", "my-template", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!installed.exists());
+
+    fs::write(
+        templates.join("report/project.yaml"),
+        "title: Испорчено\nfiles:\n  - path: main.tex\n",
+    )
+    .unwrap();
+    let custom_dir = templates.join("custom-kept");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(
+        custom_dir.join("template.yaml"),
+        "name: custom-kept\ntitle: Свой\n",
+    )
+    .unwrap();
+    let update = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "update"])
+        .output()
+        .unwrap();
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    let updated = fs::read_to_string(templates.join("report/project.yaml")).unwrap();
+    assert!(!updated.contains("Испорчено"));
+    assert!(custom_dir.join("template.yaml").is_file());
+
+    let missing = Command::new(binary)
+        .current_dir(&project)
+        .env("LATEX_COMPILER_TEMPLATES_DIR", &templates)
+        .args(["templates", "update", "missing"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("не найден"));
+    fs::remove_dir_all(&root).expect("удаление результатов теста");
 }
 
 fn document_xml(bytes: &[u8]) -> String {
